@@ -86,11 +86,14 @@ fn host_values(hash: &mut blake3::Hasher) {
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
     // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then), and whether AMD BVH atomic fences are active.
+    // for them then), AMD BVH atomic fences, heap-first-lane, hardware
+    // barycentrics, or hardware ray tracing.
     hash.update(&[
         u8::from(larp_shader::emit::host_uses_wave32()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
         u8::from(larp_shader::emit::heap_first_lane()),
+        u8::from(larp_shader::emit::host_barycentrics_supported()),
+        u8::from(larp_shader::emit::host_raytracing_supported()),
     ]);
     // And the widest waves the host runs: a host of 64-lane waves retries
     // with the 32-lane forms what does not translate for 64.
@@ -384,6 +387,21 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+/// The mesh-as-compute + passthrough VS fallback translation of a mesh
+/// program (`larp_shader::emit::translate_mesh_as_compute`), cached on disk.
+pub(crate) fn host_mesh_fallback(container: &[u8]) -> Result<larp_shader::emit::MeshFallback, String> {
+    match CACHE.get() {
+        Some(cache) => cached_mesh_fallback(
+            cache,
+            build(),
+            larp_shader::emit::host_uses_wave32(),
+            &larp_shader::emit::rules_for(container),
+            container,
+        ),
+        None => larp_shader::emit::translate_mesh_as_compute(container).map_err(|e| e.to_string()),
+    }
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
@@ -483,6 +501,166 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
+}
+
+struct TranslateMeshFallback {
+    ran: AtomicBool,
+}
+
+impl Converter for TranslateMeshFallback {
+    fn id(&self) -> &'static str {
+        "mesh-fallback.dxil"
+    }
+    fn version(&self) -> u32 {
+        2
+    }
+    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        let fb = larp_shader::emit::translate_mesh_as_compute(&input[KEYED..])
+            .map_err(|e| anyhow::Error::msg(e.to_string()))?;
+        let _zone = larp_tracy::zone!("shader cache: encode mesh fallback");
+        Ok(encode_mesh_fallback(&fb))
+    }
+}
+
+fn cached_mesh_fallback(
+    cache: &Cache,
+    build: &[u8; 32],
+    wave32: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+) -> Result<larp_shader::emit::MeshFallback, String> {
+    let input = [&build[..], &[u8::from(wave32)], &[0u8], &rules[..], container].concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
+    let converter = TranslateMeshFallback { ran: AtomicBool::new(false) };
+    for _ in 0..2 {
+        let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
+        let read = std::fs::read(&path).ok().and_then(|b| decode_mesh_fallback(&b));
+        if let Some(fb) = read {
+            let counter = if converter.ran.load(Ordering::Relaxed) { &MISSES } else { &HITS };
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(fb);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+    MISSES.fetch_add(1, Ordering::Relaxed);
+    larp_shader::emit::translate_mesh_as_compute(container).map_err(|e| e.to_string())
+}
+
+const MESH_FB_MAGIC: &[u8; 4] = b"MFB2";
+
+fn encode_sig_elements(out: &mut Vec<u8>, els: &[larp_shader::emit::MeshSigElement]) {
+    out.extend((els.len() as u32).to_le_bytes());
+    for e in els {
+        let nb = e.name.as_bytes();
+        out.extend((nb.len() as u32).to_le_bytes());
+        out.extend(nb);
+        out.extend(e.index.to_le_bytes());
+        out.push(e.kind);
+        out.push(e.comp);
+        out.push(e.interp);
+        out.extend(e.row.unwrap_or(u32::MAX).to_le_bytes());
+        out.push(e.col);
+        out.push(e.cols);
+        out.push(e.usage);
+        out.push(u8::from(e.half));
+    }
+}
+
+fn decode_sig_elements(bytes: &[u8], at: &mut usize) -> Option<Vec<larp_shader::emit::MeshSigElement>> {
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let s = bytes.get(*at..*at + n)?;
+        *at += n;
+        Some(s)
+    };
+    let u32_r = |at: &mut usize| -> Option<u32> {
+        Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?))
+    };
+    let u8_r = |at: &mut usize| -> Option<u8> { Some(take(at, 1)?[0]) };
+    let count = u32_r(at)? as usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let nlen = u32_r(at)? as usize;
+        let name = std::str::from_utf8(take(at, nlen)?).ok()?.to_owned();
+        let index = u32_r(at)?;
+        let kind = u8_r(at)?;
+        let comp = u8_r(at)?;
+        let interp = u8_r(at)?;
+        let raw_row = u32_r(at)?;
+        let row = (raw_row != u32::MAX).then_some(raw_row);
+        let col = u8_r(at)?;
+        let cols = u8_r(at)?;
+        let usage = u8_r(at)?;
+        let half = u8_r(at)? != 0;
+        out.push(larp_shader::emit::MeshSigElement {
+            name,
+            index,
+            kind,
+            comp,
+            interp,
+            row,
+            col,
+            cols,
+            usage,
+            half,
+        });
+    }
+    Some(out)
+}
+
+fn encode_mesh_fallback(fb: &larp_shader::emit::MeshFallback) -> Vec<u8> {
+    let compute = encode(&fb.compute);
+    let vertex = encode(&fb.vertex);
+    let mut out = Vec::with_capacity(4 + 1 + 20 + 8 + compute.len() + vertex.len() + 256);
+    out.extend(MESH_FB_MAGIC);
+    out.push(u8::from(fb.expanded));
+    out.extend(fb.layout.threads.to_le_bytes());
+    out.extend(fb.layout.max_vertices.to_le_bytes());
+    out.extend(fb.layout.max_primitives.to_le_bytes());
+    out.extend(fb.layout.vertex_dwords.to_le_bytes());
+    out.extend(fb.layout.primitive_dwords.to_le_bytes());
+    out.extend((compute.len() as u32).to_le_bytes());
+    out.extend(&compute);
+    out.extend((vertex.len() as u32).to_le_bytes());
+    out.extend(&vertex);
+    encode_sig_elements(&mut out, &fb.vertex_outputs);
+    encode_sig_elements(&mut out, &fb.prim_outputs);
+    out
+}
+
+fn decode_mesh_fallback(bytes: &[u8]) -> Option<larp_shader::emit::MeshFallback> {
+    if bytes.get(..4)? != MESH_FB_MAGIC {
+        return None;
+    }
+    let mut at = 4usize;
+    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
+        let s = bytes.get(*at..*at + n)?;
+        *at += n;
+        Some(s)
+    };
+    let expanded = take(&mut at, 1)?[0] != 0;
+    let u = |at: &mut usize| -> Option<u32> { Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?)) };
+    let layout = larp_shader::emit::MeshLayout {
+        threads: u(&mut at)?,
+        max_vertices: u(&mut at)?,
+        max_primitives: u(&mut at)?,
+        vertex_dwords: u(&mut at)?,
+        primitive_dwords: u(&mut at)?,
+    };
+    let clen = u(&mut at)? as usize;
+    let compute = decode(take(&mut at, clen)?)?;
+    let vlen = u(&mut at)? as usize;
+    let vertex = decode(take(&mut at, vlen)?)?;
+    let vertex_outputs = decode_sig_elements(bytes, &mut at)?;
+    let prim_outputs = decode_sig_elements(bytes, &mut at)?;
+    (at == bytes.len()).then_some(larp_shader::emit::MeshFallback {
+        compute,
+        vertex,
+        expanded,
+        layout,
+        vertex_outputs,
+        prim_outputs,
+    })
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";

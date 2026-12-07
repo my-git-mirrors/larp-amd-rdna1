@@ -20,6 +20,7 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod ambient;
 mod amdgen;
 mod askwhy;
 mod texheap;
@@ -81,6 +82,7 @@ pub mod hdr;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
+mod mesh_indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

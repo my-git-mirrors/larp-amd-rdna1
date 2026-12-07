@@ -28,7 +28,11 @@ static bool _20866;
 static const uint _85[78] = { 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 2u, 4u, 6u, 0u, 0u, 0u, 0u, 2u, 2u, 2u, 2u, 4u, 4u, 4u, 4u, 6u, 6u, 6u, 6u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 1065353216u, 3212902400u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u, 3214868480u };
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifdef LARP_NO_RT
+static const uint scene0 = 0u;
+#else
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -3183,7 +3187,11 @@ void comp_main()
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2952));
                         if (shows_structure(_rsH))
                         {
+#ifdef LARP_NO_RT
+                            uint _rsS = 0u;
+#else
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
+#endif
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2888), asfloat(_2889), asfloat(_2890)), _2931, float3(_2776, _2778, _2780), asfloat(_2952), _rpH, _74);
                         }
                         uint _8395 = asuint(_rhH.t); // t, else t max

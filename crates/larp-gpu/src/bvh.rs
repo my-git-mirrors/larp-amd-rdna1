@@ -83,7 +83,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
 /// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
 /// structure is built, and a program is given 0.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    if !hooked() {
+    if !hooked() || !larp_shader::emit::host_raytracing_supported() {
         return None;
     }
     let crate::descriptor::View::Shader(_, Some(d)) = view else {

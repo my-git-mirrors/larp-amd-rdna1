@@ -1560,6 +1560,27 @@ impl HostHeap {
         }
     }
 
+    /// Makes slot `index` (a dynamic one) a 2D float SRV of a depth texture
+    /// (`camera_depth` for `crate::ambient`'s reflection-miss stand-in).
+    pub(crate) fn camera_depth_at(&self, index: u32, resource: &ID3D12Resource, format: DXGI_FORMAT) {
+        let Some(host) = host() else { return };
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MipLevels: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: live device, live depth resource, valid CPU handle.
+        unsafe { host.device.CreateShaderResourceView(resource, Some(&desc), self.cpu(index)) };
+        self.set_shift(index, 0);
+        self.keep_shown(index, resource);
+    }
+
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever

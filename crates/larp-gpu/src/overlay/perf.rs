@@ -67,6 +67,15 @@ pub(crate) fn presented() {
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The presented picture's output size `[width, height]` in pixels.
+static OUTPUT_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Records the current presented output resolution for the panel.
+pub(crate) fn output_size(width: u32, height: u32) {
+    OUTPUT_SIZE[0].store(width, Ordering::Relaxed);
+    OUTPUT_SIZE[1].store(height, Ordering::Relaxed);
+}
+
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: f64, copied_mb: f64) {
     BUSY.store((busy_percent as f32).to_bits(), Ordering::Relaxed);
@@ -82,7 +91,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, TOGGLES, toggles};
+    use super::{BUSY, COPIED, OUTPUT_SIZE, Ordering, PRESENTS, TOGGLES, toggles};
 
     /// The panel's width in characters, enough for "resolution" and a
     /// render and output size of 4K. The graph has a bar for each three
@@ -659,12 +668,20 @@ mod sampler {
             rows.push(line(larp_core::i18n::text("perf.upscaler"), upscaler, upscaler_tone));
             if upscaling && rw > 0 && ow > 0 {
                 let ratio = f64::from(ow) / f64::from(rw);
+                let part = f64::from(rw) / f64::from(ow.max(1));
+                let near = MODE_NEAR_PIXELS / f64::from(ow.max(1));
                 let mode = match mode_key(rw, ow) {
                     Some(key) => format!("{} {ratio:.2}x", larp_core::i18n::text(key)),
+                    None if (0.77 - part).abs() <= near => format!("ultra quality {ratio:.2}x"),
                     None => format!("{ratio:.2}x"),
                 };
                 rows.push(line(larp_core::i18n::text("perf.mode"), mode, Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.resolution"), format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
+            } else {
+                let [ow, oh] = [OUTPUT_SIZE[0].load(Ordering::Relaxed), OUTPUT_SIZE[1].load(Ordering::Relaxed)];
+                if ow > 0 && oh > 0 {
+                    rows.push(line(larp_core::i18n::text("perf.resolution"), format!("{ow}x{oh}"), Tone::Value));
+                }
             }
             // Frame generation: the generator that generates now, its
             // version (FSR's as AMD's runtime named it for the context it

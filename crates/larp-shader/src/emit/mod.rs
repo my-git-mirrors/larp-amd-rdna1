@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod bary_gs;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -111,6 +112,7 @@ pub mod host;
 pub mod key;
 mod lower;
 mod made;
+mod mesh_vs;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -123,16 +125,23 @@ use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
+pub use bary_gs::{bary_list_gs, ps_synth_bary_indices};
+pub use container::SigElement as MeshSigElement;
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_max_wave, host_uses_wave32, set_host_amd,
-    set_host_max_wave, set_host_rdna2,
+    SYNTH_BARY_NAME, bary_approx, bvh_fences_enabled, defer_pixel_discards, heap_first_lane,
+    heap_nonuniform_programs, host_barycentrics_supported, host_max_wave,
+    host_raytracing_supported, host_uses_wave32, set_host_amd, set_host_barycentrics_supported,
+    set_host_max_wave, set_host_raytracing_supported, set_host_rdna2,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES,
+    MESH_COMPUTE_SPACES, MESH_OUT_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SHIFT_STRUCTURE,
+    SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES,
+    USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS,
+    USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
@@ -328,6 +337,145 @@ pub struct UserData {
     pub dword: u32,
 }
 
+/// What a mesh program translated by [`translate_mesh_as_compute`] writes,
+/// for hosts without hardware mesh shaders (e.g. RDNA1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshLayout {
+    pub threads: u32,
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_dwords: u32,
+    pub primitive_dwords: u32,
+}
+
+impl MeshLayout {
+    /// Bytes `groups` mesh workgroups write to vertices (`u0`), indices (`u1`),
+    /// and per-primitive outputs (`u2`).
+    pub fn bytes(&self, groups: u32) -> [u64; 3] {
+        let g = u64::from(groups);
+        [
+            g * u64::from(self.max_vertices) * u64::from(self.vertex_dwords) * 4,
+            g * u64::from(self.max_primitives) * 12,
+            g * u64::from(self.max_primitives) * u64::from(self.primitive_dwords) * 4,
+        ]
+    }
+}
+
+/// A mesh program for hosts without mesh shaders: the compute shader that
+/// runs it, and the vertex shader that draws what it wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshFallback {
+    pub compute: HostShader,
+    pub vertex: HostShader,
+    pub expanded: bool,
+    pub layout: MeshLayout,
+    pub vertex_outputs: Vec<MeshSigElement>,
+    pub prim_outputs: Vec<MeshSigElement>,
+}
+
+impl MeshFallback {
+    /// Rebuilds the passthrough vertex shader DXIL with synthesized `LARP_BARY`
+    /// outputs (drawn unindexed, 3 vertices per primitive — no GS needed).
+    pub fn vertex_dxil_with_bary(&self, synth_bary: &[(u32, u32)]) -> Vec<u8> {
+        mesh_vs::vertex_shader(
+            &self.vertex_outputs,
+            &self.prim_outputs,
+            self.layout.vertex_dwords,
+            self.layout.primitive_dwords,
+            synth_bary,
+        )
+    }
+}
+
+/// Translates the mesh program of a console shader container as a compute
+/// shader writing vertices/indices/primitives to scratch buffers, paired with
+/// a passthrough vertex shader that draws them ([`MeshFallback`]).
+pub fn translate_mesh_as_compute(container: &[u8]) -> Result<MeshFallback, ShaderError> {
+    let _zone = larp_tracy::zone!("shader: translate mesh-as-compute");
+    let c = Container::parse(container)?;
+    let native = translated_program(&c)?;
+    if native.stage != HwStage::Ms {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a container without a mesh program",
+        });
+    }
+    let p = crate::spill::build(&native)?;
+    structure::without_live_quads(|| {
+        let st = structure::structure(&p);
+        let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+        let io = io::raise(&p, &native)?;
+        let st = st?;
+        ir::with_gone(by_hash::stripped_gone(&c), || {
+            let _rules = by_hash::enter(by_hash::rules(&c));
+            let _hash = by_hash::enter_hash(by_hash::hash(&c));
+            let _lowering = by_hash::enter_lowering(by_hash::lowering(&c));
+            match emit_mesh_as_compute(&c, &native, &p, &st, &io, &res) {
+                Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
+                    lower::with_measured_descriptors(|| {
+                        emit_mesh_as_compute(&c, &native, &p, &st, &io, &res)
+                    })
+                }
+                r => r,
+            }
+        })
+    })
+}
+
+fn emit_mesh_as_compute(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<MeshFallback, ShaderError> {
+    let crate::native::StageIo::Ms(ms) = &native.io else {
+        return Err(ShaderError::Unsupported {
+            offset: 0,
+            what: "a mesh program run as compute that is no mesh program",
+        });
+    };
+    let (compute, _, outputs, prims) = emit_program_inner(c, native, p, st, io, res, true)?;
+    let layout = MeshLayout {
+        threads: ms.threads,
+        max_vertices: ms.max_vertices,
+        max_primitives: ms.max_primitives,
+        vertex_dwords: 4 * outputs.len() as u32,
+        primitive_dwords: 4 * prims.len() as u32,
+    };
+    let vertex = HostShader {
+        stage: HwStage::Vs,
+        dxil: mesh_vs::vertex_shader(
+            &outputs,
+            &prims,
+            layout.vertex_dwords,
+            layout.primitive_dwords,
+            &[],
+        ),
+        user_data: Vec::new(),
+        samplers: Vec::new(),
+        static_samplers: Vec::new(),
+        root_cbvs: Vec::new(),
+        root_srvs: Vec::new(),
+        root_uavs: Vec::new(),
+        root_indexed_views: Vec::new(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        lds_meetings: [0; 2],
+        constant_reads: Vec::new(),
+        slot_views: Vec::new(),
+    };
+    Ok(MeshFallback {
+        compute,
+        vertex,
+        expanded: !prims.is_empty(),
+        layout,
+        vertex_outputs: outputs,
+        prim_outputs: prims,
+    })
+}
+
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -439,7 +587,9 @@ fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
 /// The translation reads the feature nowhere else but in [`loop_limit`], whose value is a setting
 /// of its own. The shader cache keys on it.
 pub fn differs_by_diagnostics(container: &[u8]) -> bool {
-    sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
+    sites::counted()
+        && host_raytracing_supported()
+        && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
 /// What `LARP_NO_LIVE_QUADS` says of the pixel programs whose killed lanes go on with their
@@ -1123,6 +1273,19 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let (shader, wave_size, _, _) = emit_program_inner(c, native, p, st, io, res, false)?;
+    Ok((shader, wave_size))
+}
+
+fn emit_program_inner(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    mesh_as_compute: bool,
+) -> Result<(HostShader, Option<u32>, Vec<container::SigElement>, Vec<container::SigElement>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1131,6 +1294,9 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel && !lower::host_barycentrics_supported() {
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
@@ -1204,10 +1370,16 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+        if mesh_as_compute {
+            lower::lower_mesh_as_compute(&parts)
+        } else {
+            lower::lower(&parts)
+        }
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
-        stage: native.stage,
+        stage: if mesh_as_compute { HwStage::Cs } else { native.stage },
         dxil: l.dxil,
         user_data: l.user_data,
         static_samplers: l
@@ -1233,7 +1405,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
-    Ok((shader, wave_size))
+    Ok((shader, wave_size, parts.outputs, parts.prims))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,
