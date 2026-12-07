@@ -530,8 +530,8 @@ fn cached_mesh_fallback(
     rules: &[u8; 32],
     container: &[u8],
 ) -> Result<larp_shader::emit::MeshFallback, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[0u8], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
+    let input = [&build[..], &[u8::from(wave32)], &[0u8], &rules[..], &[0u8], container].concat();
+    assert_eq!(input.len(), KEYED + container.len());
     let converter = TranslateMeshFallback { ran: AtomicBool::new(false) };
     for _ in 0..2 {
         let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
