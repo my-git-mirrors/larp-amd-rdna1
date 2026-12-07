@@ -147,6 +147,16 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// Container declares DXIL `RAYTRACING_TIER_1_1` (`SFI0` bit 20) or binds a structure.
+    requires_rt: bool,
+    /// Container declares DXIL `BARYCENTRICS` (`SFI0` bit 17).
+    requires_barycentrics: bool,
+}
+
+impl File {
+    fn needs_rt(&self) -> bool {
+        self.requires_rt || !self.views.is_empty() || self.heap
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -180,10 +190,87 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
+/// Embedded no-RT (`-DLARP_NO_RT=1`) replacements for the five `CS_TraceShadowRays_*`
+/// compute shaders whose console code cannot be translated natively and whose normal
+/// replacements require DXR Tier 1.1. On GPUs without DXR 1.1 (e.g. RDNA1), running
+/// these miss-only variants writes `1.0` (unshadowed) into local-light shadow masks so
+/// ceiling lights and indoor lamps stay illuminated instead of turning pitch black.
+fn no_rt_files() -> &'static HashMap<(String, &'static str), File> {
+    static EMBEDDED: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+    EMBEDDED.get_or_init(|| {
+        const ENTRIES: [(&str, &[u8], &str); 5] = [
+            (
+                "002e93a6cc2aa355",
+                include_bytes!(concat!(env!("OUT_DIR"), "/002e93a6cc2aa355.compute.nort.dxil")),
+                include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.interface"),
+            ),
+            (
+                "07c93bfb77fecebb",
+                include_bytes!(concat!(env!("OUT_DIR"), "/07c93bfb77fecebb.compute.nort.dxil")),
+                include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.interface"),
+            ),
+            (
+                "0e64f14fae060d04",
+                include_bytes!(concat!(env!("OUT_DIR"), "/0e64f14fae060d04.compute.nort.dxil")),
+                include_str!("../../../shaders/replace/0e64f14fae060d04.compute.interface"),
+            ),
+            (
+                "96ccb14ef981fd85",
+                include_bytes!(concat!(env!("OUT_DIR"), "/96ccb14ef981fd85.compute.nort.dxil")),
+                include_str!("../../../shaders/replace/96ccb14ef981fd85.compute.interface"),
+            ),
+            (
+                "dbdbf36298727135",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dbdbf36298727135.compute.nort.dxil")),
+                include_str!("../../../shaders/replace/dbdbf36298727135.compute.interface"),
+            ),
+        ];
+        let mut map = HashMap::new();
+        for (hash, raw, iface_text) in ENTRIES {
+            let mut bytes = raw.to_vec();
+            let Ok(c) = Container::parse(&bytes) else {
+                continue;
+            };
+            let Ok(bindings) = bindings(&c) else {
+                continue;
+            };
+            let Ok(interface) = parse_interface(iface_text) else {
+                continue;
+            };
+            let digest = larp_shader::emit::container_digest(&bytes);
+            let digest_set = bytes[4..20] != digest;
+            if digest_set {
+                bytes[4..20].copy_from_slice(&digest);
+            }
+            map.insert(
+                (hash.to_owned(), "compute"),
+                File {
+                    path: PathBuf::from(format!("<embedded no-RT {hash}.compute.dxil>")),
+                    bytes,
+                    digest_set,
+                    bindings,
+                    views: Vec::new(),
+                    heap: false,
+                    interface: Some(interface),
+                    requires_rt: false,
+                    requires_barycentrics: false,
+                },
+            );
+        }
+        map
+    })
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    files().get(&(hash.to_owned(), stage))
+    let key = (hash.to_owned(), stage);
+    if !larp_shader::emit::host_raytracing_supported()
+        && let Some(f) = no_rt_files().get(&key)
+    {
+        return Some(f);
+    }
+    files().get(&key)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -368,6 +455,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
 /// What an `.interface` file declares ([`Interface`]).
 fn read_interface(path: &Path) -> Result<Interface, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    parse_interface(&text)
+}
+
+fn parse_interface(text: &str) -> Result<Interface, String> {
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -434,6 +525,12 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let sfi0 = c
+        .part(FourCC(*b"SFI0"))
+        .and_then(|p| p.data.get(..8))
+        .map_or(0u64, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    let requires_rt = (sfi0 & (1u64 << 20)) != 0 || bindings.iter().any(|b| b.structure);
+    let requires_barycentrics = (sfi0 & (1u64 << 17)) != 0;
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -447,6 +544,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        requires_rt,
+        requires_barycentrics,
     };
     Ok(((hash, stage), file))
 }
@@ -602,6 +701,24 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
+    if file.needs_rt() && !larp_shader::emit::host_raytracing_supported() {
+        tracing::debug!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement skipped: requires Raytracing Tier 1.1"
+        );
+        return None;
+    }
+    if file.requires_barycentrics && !larp_shader::emit::host_barycentrics_supported() {
+        tracing::debug!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement skipped: requires SV_Barycentrics"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -711,6 +828,12 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
+    if file.needs_rt() && !larp_shader::emit::host_raytracing_supported() {
+        return None;
+    }
+    if file.requires_barycentrics && !larp_shader::emit::host_barycentrics_supported() {
+        return None;
+    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);

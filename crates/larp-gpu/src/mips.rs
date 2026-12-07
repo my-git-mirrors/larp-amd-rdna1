@@ -1698,8 +1698,25 @@ impl Store {
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
         // `LARP_KEPT_MIPS_MB`: no more than that kept, whatever the heaps'
         // free space says (it counts every pool's holes, which a texture of
-        // another size does not fit: #889).
-        if let Some(cap) = kept_cap() {
+        // another size does not fit: #889). On <= 8 GiB VRAM cards (such as
+        // 8 GB RDNA 1 GPUs), default to 512 MiB unless disabled via
+        // `LARP_KEPT_MIPS_MB=off`, preventing VRAM spill into shared RAM.
+        let cap = kept_cap().or_else(|| {
+            if f.budget <= 8 << 30 && !kept_cap_disabled() {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        mb = 512,
+                        budget_mb = f.budget >> 20,
+                        "kept mip levels: auto-capped at 512 MiB on <= 8 GiB VRAM card (LARP_KEPT_MIPS_MB=off to disable)"
+                    );
+                }
+                Some(512 << 20)
+            } else {
+                None
+            }
+        });
+        if let Some(cap) = cap {
             while self.kept_bytes > cap {
                 if self.drop_oldest(frame).is_none() {
                     break;
@@ -1744,6 +1761,15 @@ fn kept_cap() -> Option<u64> {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
         cap
+    })
+}
+
+fn kept_cap_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_KEPT_MIPS_MB").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "unlimited")
+        })
     })
 }
 

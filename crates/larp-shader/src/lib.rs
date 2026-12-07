@@ -55,6 +55,7 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_BARY_APPROX",
     "LARP_BVH_FENCES",
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",

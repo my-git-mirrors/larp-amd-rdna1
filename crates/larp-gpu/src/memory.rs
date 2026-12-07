@@ -665,6 +665,34 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Lightweight directory binding for unbuilt RT BVH walkers on hosts without
+/// DXR Tier 1.1: hands out the zeroed page directory and null UAV slot without
+/// mapping title pages, refreshing shadow copies (`Who::RtWhole`), or declaring
+/// `gpu_writes` (eliminating global `MEMORY` lock contention and `relay_wait`
+/// stalls when no BVH exists).
+pub(crate) fn empty_ready(list: &HostList, heap: &HostHeap) -> Option<Ready> {
+    let mut guard = memory();
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let m = guard.as_mut()?;
+    let key = std::ptr::from_ref(heap) as usize;
+    let base = if let Some(run) = m.heaps.get(&key) {
+        run.base
+    } else {
+        let base = heap.dynamic(COPIES + 1)?;
+        heap.null_raw_uav_at(base);
+        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        base
+    };
+    const READ: usize = usize::MAX - 0x6d;
+    if list.first_use(READ) {
+        list.keep(&m.directory.0);
+        list.keep(&m.faults.0);
+    }
+    Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy

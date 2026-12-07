@@ -1958,6 +1958,37 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(lanes = max, "host device: shaders translated for waves of this many lanes");
             larp_shader::emit::set_host_max_wave(max);
         }
+        // Pixel-shader SV_Barycentrics / attributeAtVertex capability (false on RDNA1 under Linux RADV).
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        let hw_bary = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+            && o3.BarycentricsSupported.as_bool();
+        let bary = match std::env::var_os("LARP_HOST_BARYCENTRICS") {
+            Some(v) if v == "0" => false,
+            Some(v) if v == "1" => true,
+            _ => hw_bary,
+        };
+        larp_shader::emit::set_host_barycentrics_supported(bary);
+        tracing::info!(
+            bary,
+            hw_bary,
+            approx = larp_shader::emit::bary_approx(),
+            "host device: shader barycentrics"
+        );
+        // Inline ray-tracing capability (false on RDNA1 without radv_emulate_rt=true).
+        let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let hw_rt = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut o5).cast(), size_of_val(&o5) as u32)
+            .is_ok()
+            && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        let rt = match std::env::var_os("LARP_HOST_RT") {
+            Some(v) if v == "0" => false,
+            Some(v) if v == "1" => true,
+            _ => hw_rt,
+        };
+        larp_shader::emit::set_host_raytracing_supported(rt);
+        tracing::info!(rt, hw_rt, tier = o5.RaytracingTier.0, "host device: raytracing tier 1.1");
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2002,7 +2033,7 @@ fn create() -> windows::core::Result<Host> {
         // The RX 6000 workarounds (AMD RDNA 2 under Windows): by the card's generation, its PCI
         // device id (`crate::amdgen`), where the table knows it; else by what the driver lacks:
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
-        // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
+        // `crate::byteviews`). Also enabled on RDNA 1 (no hardware mesh shaders, e.g. under RADV).
         let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
         let byte_offset_views = {
             let mut options = [0i32; 4];
@@ -2011,7 +2042,12 @@ fn create() -> windows::core::Result<Host> {
                 .is_ok()
                 && options[1] != 0
         };
-        let rdna2 = is_amd && crate::amdgen::rdna2_workarounds(generation, byte_offset_views);
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let hw_mesh = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+        let rdna2 = is_amd && (crate::amdgen::rdna2_workarounds(generation, byte_offset_views) || !hw_mesh);
         larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             let driver = adapter
@@ -2200,6 +2236,45 @@ const HELD_LATELY: usize = 8;
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
+/// Mesh-fallback scratch pool kind: output data (vertices/indices/prims) vs
+/// generated ExecuteIndirect commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshScratchPool {
+    Data = 0,
+    Commands = 1,
+}
+
+#[derive(Default)]
+struct ListMeshScratch {
+    slots: [Option<(ID3D12Resource, u64)>; 2],
+    cursors: [u64; 2],
+}
+
+/// Shared device-local mesh-fallback scratch ring buffers (`Data` = 96 MiB,
+/// `Commands` = 256 KiB). All graphics command lists execute serially on the
+/// direct queue, so sharing the rings keeps mesh-fallback VRAM bounded.
+static MESH_SCRATCH_SHARED: Mutex<[Option<(ID3D12Resource, u64)>; 2]> = Mutex::new([None, None]);
+
+fn shared_mesh_scratch(pool_idx: usize, needed: u64) -> Option<(ID3D12Resource, u64)> {
+    let mut shared = MESH_SCRATCH_SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((buf, cap)) = &shared[pool_idx]
+        && *cap >= needed
+    {
+        return Some((buf.clone(), *cap));
+    }
+    let host = host()?;
+    let min_alloc = if pool_idx == MeshScratchPool::Commands as usize {
+        crate::mesh_indirect::CMD_RING_BYTES
+    } else {
+        crate::mesh_indirect::DATA_RING_BYTES
+    };
+    let alloc = needed.max(min_alloc).next_multiple_of(64 << 10);
+    let buffer = host.uav_buffer(Pool::Bind, alloc)?;
+    name(&buffer, || format!("mesh fallback shared {pool_idx} {alloc:#x}"));
+    shared[pool_idx] = Some((buffer.clone(), alloc));
+    Some((buffer, alloc))
+}
+
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
@@ -2215,6 +2290,8 @@ pub(crate) struct HostList {
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
+    /// Device-local ring slices for mesh-as-compute fallback (`mesh_indirect`).
+    mesh_scratch: Mutex<ListMeshScratch>,
     /// The title textures the list names, by host copy: by a use of a
     /// command of the title's ([`HostList::uses`]) or by a barrier of the
     /// title's ([`HostList::stated`]). The list moves none of them itself
@@ -6403,10 +6480,12 @@ impl Host {
                         )
                         .is_ok()
             };
-            let mesh = ok
+            let hw_mesh = ok
                 && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                 && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
-            tracing::info!(supported = mesh, "host device: mesh shaders");
+            let forced_fallback = std::env::var_os("LARP_MESH_FALLBACK").is_some_and(|v| v == "1");
+            let mesh = hw_mesh && !forced_fallback;
+            tracing::info!(supported = mesh, hw_mesh, forced_fallback, "host device: mesh shaders");
             mesh
         })
     }
@@ -6572,6 +6651,7 @@ impl Host {
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
+                mesh_scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
@@ -10555,6 +10635,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner()).cursors = [0, 0];
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -11610,6 +11691,56 @@ impl HostList {
             self.keep(&old_buf);
         }
         Some(buffer)
+    }
+
+    /// Whether `len` bytes fit in the current mesh-fallback ring buffer without wrapping.
+    pub(crate) fn mesh_scratch_fits(&self, len: u64, pool: MeshScratchPool) -> bool {
+        let align = if pool == MeshScratchPool::Commands { 64 } else { 256 };
+        let needed = len.max(align).next_multiple_of(align);
+        let idx = pool as usize;
+        let ms = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, cap)) = &ms.slots[idx] {
+            let cur = ms.cursors[idx];
+            cur > 0 && cur.saturating_add(needed) <= *cap
+        } else {
+            false
+        }
+    }
+
+    /// Suballocates a slice of `len` bytes from the shared mesh-fallback ring buffer
+    /// (`pool`), returning `(buffer, byte_offset, wrapped_or_first)`.
+    pub(crate) fn mesh_scratch(&self, len: u64, pool: MeshScratchPool) -> Option<(ID3D12Resource, u64, bool)> {
+        let align = if pool == MeshScratchPool::Commands { 64 } else { 256 };
+        let needed = len.max(align).next_multiple_of(align);
+        let idx = pool as usize;
+        {
+            let mut ms = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((buf, cap)) = &ms.slots[idx]
+                && *cap >= needed
+            {
+                let buf = buf.clone();
+                let cap = *cap;
+                let cur = ms.cursors[idx];
+                let (offset, wrapped) = if cur > 0 && cur.saturating_add(needed) <= cap {
+                    ms.cursors[idx] = cur + needed;
+                    (cur, false)
+                } else {
+                    ms.cursors[idx] = needed;
+                    (0, true)
+                };
+                return Some((buf, offset, wrapped));
+            }
+        }
+        let (buf, cap) = shared_mesh_scratch(idx, needed)?;
+        let old = {
+            let mut ms = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
+            ms.cursors[idx] = needed;
+            ms.slots[idx].replace((buf.clone(), cap))
+        };
+        if let Some((old_buf, _)) = old {
+            self.keep(&old_buf);
+        }
+        Some((buf, 0, true))
     }
 
     /// A place of `size` bytes in the list's indirect scratch buffer
@@ -13464,6 +13595,7 @@ impl Host {
             })
             .collect();
         let own = (desc.Width as u32, desc.Height);
+        crate::overlay::perf::output_size(own.0, own.1);
         let (width, height) = over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.

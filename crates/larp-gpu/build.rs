@@ -1,5 +1,6 @@
 //! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! `src/texheap.rs`, plus the embedded no-RT (`-DLARP_NO_RT=1`) shadow-ray replacement shaders
+//! for GPUs without DXR Tier 1.1 (e.g. AMD RDNA1). Only a Windows target has D3D12.
 //!
 //! And `LARP_SHADER_CACHE_SOURCE`: the digest of `src/shader_cache.rs`'s code without
 //! comments, doc comments and tests (`../larp-shader/src_hash.rs`), part of the shader cache's
@@ -8,7 +9,74 @@
 #[path = "../larp-shader/src_hash.rs"]
 mod src_hash;
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const NO_RT_SHADOW_HASHES: [&str; 5] = [
+    "002e93a6cc2aa355",
+    "07c93bfb77fecebb",
+    "0e64f14fae060d04",
+    "96ccb14ef981fd85",
+    "dbdbf36298727135",
+];
+
+fn dxc() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    "dxc".into()
+}
+
+fn compile_no_rt_shadows() {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let replace_dir = manifest_dir.join("../../shaders/replace");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let header = replace_dir.join("trace_shadow_rays.hlsli");
+    println!("cargo:rerun-if-changed={}", header.display());
+    let header_mtime = std::fs::metadata(&header).and_then(|m| m.modified()).ok();
+    let dxc = dxc();
+    for hash in NO_RT_SHADOW_HASHES {
+        let src = replace_dir.join(format!("{hash}.compute.hlsl"));
+        let iface = replace_dir.join(format!("{hash}.compute.interface"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        println!("cargo:rerun-if-changed={}", iface.display());
+        let dst = out_dir.join(format!("{hash}.compute.nort.dxil"));
+        let src_mtime = std::fs::metadata(&src).and_then(|m| m.modified()).ok();
+        let dst_mtime = std::fs::metadata(&dst).and_then(|m| m.modified()).ok();
+        let up_to_date = dst_mtime.is_some()
+            && dst_mtime >= src_mtime
+            && dst_mtime >= header_mtime;
+        if up_to_date {
+            continue;
+        }
+        let status = Command::new(&dxc)
+            .args([
+                "-nologo",
+                "-T",
+                "cs_6_6",
+                "-E",
+                "main",
+                "-HV",
+                "2021",
+                "-O3",
+                "-Qstrip_reflect",
+                "-DLARP_NO_RT=1",
+            ])
+            .arg(&src)
+            .arg("-Fo")
+            .arg(&dst)
+            .status()
+            .unwrap_or_else(|e| panic!("failed to run {} for {}: {e}", dxc.display(), src.display()));
+        assert!(
+            status.success(),
+            "dxc failed compiling no-RT shadow shader {}",
+            Path::new(&src).display()
+        );
+    }
+}
+
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=d3d12ma");
     println!("cargo:rerun-if-changed=src/shader_cache.rs");
     println!("cargo:rerun-if-changed=../larp-shader/src_hash.rs");
@@ -50,6 +118,7 @@ fn main() {
     if let Some(version) = version {
         println!("cargo:rustc-env=LARP_VERSION={version}");
     }
+    compile_no_rt_shadows();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
