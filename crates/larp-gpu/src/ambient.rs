@@ -24,7 +24,7 @@
 //! - `LARP_AMBIENT_REFLECT=0|<multiple>` (default `1.0`)
 //! - `LARP_AMBIENT_SPECULAR=0|<scale>[,<blend>]` (default `0.8,0.0`)
 //! - `LARP_AMBIENT_MOST=<multiple>` (default `2.2`)
-//! - `LARP_AMBIENT_SETTLE=0|<ms>[,<jump>[,<fresh>]]` (default `250,3`)
+//! - `LARP_AMBIENT_SETTLE=0|<ms>[,<jump>[,<fresh>]]` (default `350,12`)
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -252,14 +252,14 @@ struct Settle {
 fn settle() -> Option<Settle> {
     static SET: OnceLock<Option<Settle>> = OnceLock::new();
     *SET.get_or_init(|| {
-        let val = std::env::var("LARP_AMBIENT_SETTLE").unwrap_or_else(|_| "250,3".into());
+        let val = std::env::var("LARP_AMBIENT_SETTLE").unwrap_or_else(|_| "350,12".into());
         let mut parts = val.split(',').map(|p| p.trim().parse::<f32>().ok());
         let ms = parts.next().flatten().filter(|v| v.is_finite() && *v > 0.0)?;
         let jump = parts
             .next()
             .flatten()
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(3.0);
+            .unwrap_or(12.0);
         let fresh = parts
             .next()
             .flatten()
@@ -341,13 +341,30 @@ void keep(uint3 at : SV_DispatchThreadID) {
 [numthreads(1, 1, 1)]
 void mean() {
     float3 sum = 0;
-    for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
+    float3 wsum = 0;
+    float wtotal = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float3 c = cells[i].rgb;
+        float l = dot(c, LUMA);
+        float w = 1.0 + min(l, 4.0) * 2.0;
+        sum += c;
+        wsum += c * w;
+        wtotal += w;
+    }
     float4 was = cells[CELLS];
-    float3 now = sum / CELLS;
+    float3 avg = sum / CELLS;
+    float3 bright = wsum / max(wtotal, 1e-5);
+    float3 now = lerp(avg, bright, 0.45);
     float a = max(dot(now, LUMA), 1e-5), b = max(dot(was.rgb, LUMA), 1e-5);
-    bool jumped = jump > 0.0 && max(a / b, b / a) > jump;
+    // Asymmetric room irradiance memory: adapt smoothly upward toward lights,
+    // decay slowly (~4 s) when panning away from windows/lamps so the room
+    // does not go dark; only snap on huge scene cuts (>12x up / >24x down).
+    bool rising = a >= b;
+    bool jumped = jump > 0.0 && (rising ? (a / b > jump) : (b / a > jump * 2.0));
+    float follow_down = 1.0 - exp(-max(dt, 0.001) / 4.0);
+    float rate = jumped ? 1.0 : (rising ? follow : min(follow, follow_down));
     float age = was.a > 0.0 && !jumped ? was.a + dt : 0.001;
-    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, jumped ? 1.0 : follow) : now, age);
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, age);
 }
 #endif
 
@@ -511,7 +528,8 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    float3 room = cells[CELLS].rgb;
+    found = max(lerp(found, room, 0.35), room * 0.50) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float f_luma = dot(found, LUMA);
     if (f_luma > 16.0) found *= 16.0 / f_luma;
@@ -578,7 +596,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    float3 room = cells[CELLS].rgb;
+    float3 env_floor = max(room * 0.60, float3(0.025, 0.026, 0.030));
+    found = max(lerp(found, room, 0.35), env_floor) * level * open;
     float3 was = unpack(light[p]);
     was = (any(isnan(was)) || any(isinf(was))) ? 0.0 : max(was, 0.0);
     if (is_garbage_probe(was)) was = 0.0;
