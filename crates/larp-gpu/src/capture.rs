@@ -3,7 +3,7 @@
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
 //! size. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
-//! `LARP_DUMP_TARGETS` set, and for a frame asked for on demand
+//! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
 
 use std::path::PathBuf;
@@ -21,6 +21,35 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Set by [`screenshot_key`] (F12) to save the next presented frame at full native resolution.
+static SCREENSHOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Queues a full-resolution PNG screenshot of the next presented frame (F12).
+pub fn screenshot_key() {
+    SCREENSHOT.store(true, std::sync::atomic::Ordering::Release);
+    tracing::info!("screenshot: queued for next presented frame");
+}
+
+/// Whether a full-resolution screenshot is queued for the current present.
+pub(crate) fn screenshot_pending() -> bool {
+    SCREENSHOT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Consumes a pending screenshot request.
+pub(crate) fn take_screenshot() -> bool {
+    SCREENSHOT.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+fn screenshot_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LARP_SCREENSHOT_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(data) = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(data).join("screenshots");
+    }
+    PathBuf::from("screenshots")
+}
 
 /// Whether `frame` is one asked for on demand: the frame of [`NOW`] and,
 /// with `LARP_CAPTURE_FRAMES=<n>`, the `n - 1` after it. For an event
@@ -208,10 +237,10 @@ static RING: std::sync::Mutex<std::collections::VecDeque<String>> =
 #[cfg(feature = "diagnostics")]
 const RING_LINES: usize = 6000;
 
-/// Whether `LARP_CAPTURE_WORLD` is set.
+/// Whether `LARP_CAPTURE_WORLD` is on.
 fn world_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_CAPTURE_WORLD").is_some())
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_WORLD"))
 }
 
 /// The first frame that ran 500 draws or more (`LARP_CAPTURE_WORLD`).
@@ -410,6 +439,92 @@ fn read_back_of(
     }
 }
 
+/// Saves a full-resolution PNG screenshot read back by [`read_back`] into
+/// `$LARP_SCREENSHOT_DIR` (or `$LARP_DATA_DIR/screenshots`).
+pub(crate) fn save_full_res_screenshot(
+    buffer: &ID3D12Resource,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+) {
+    let f = footprint.Footprint;
+    enum PixelKind {
+        Rgba8,
+        Bgra8,
+        Rgb10A2,
+    }
+    let kind = match f.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => PixelKind::Rgba8,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => PixelKind::Bgra8,
+        DXGI_FORMAT_R10G10B10A2_UNORM => PixelKind::Rgb10A2,
+        other => {
+            tracing::warn!(format = other.0, "screenshot: unsupported swapchain format");
+            return;
+        }
+    };
+    let w = f.Width;
+    let h = f.Height;
+    let pitch = f.RowPitch as usize;
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copy finished (`self.execute` waited for it); mapping spans `pitch * h`.
+    let raw = unsafe {
+        if buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!("screenshot: failed to map readback buffer");
+            return;
+        }
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h as usize);
+        let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+        for y in 0..h as usize {
+            raw.push(0);
+            let row = &rows[y * pitch..];
+            for x in 0..w as usize {
+                let p = &row[x * 4..][..4];
+                match kind {
+                    PixelKind::Rgba8 => raw.extend_from_slice(&p[..3]),
+                    PixelKind::Bgra8 => raw.extend([p[2], p[1], p[0]]),
+                    PixelKind::Rgb10A2 => {
+                        let v = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+                        raw.extend([
+                            ((v & 0x3FF) >> 2) as u8,
+                            (((v >> 10) & 0x3FF) >> 2) as u8,
+                            (((v >> 20) & 0x3FF) >> 2) as u8,
+                        ]);
+                    }
+                }
+            }
+        }
+        buffer.Unmap(0, None);
+        raw
+    };
+    let dir = screenshot_dir();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let path = dir.join(format!("screenshot-{ts}-{w}x{h}.png"));
+    let write = move || {
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            tracing::warn!(error = %e, dir = %dir.display(), "screenshot: could not create folder");
+            return;
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut header = Vec::new();
+        header.extend(w.to_be_bytes());
+        header.extend(h.to_be_bytes());
+        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+        chunk(&mut png, b"IHDR", &header);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
+        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        chunk(&mut png, b"IDAT", idat);
+        chunk(&mut png, b"IEND", &[]);
+        match std::fs::write(&path, png) {
+            Ok(()) => tracing::info!(path = %path.display(), width = w, height = h, "screenshot: saved full-resolution PNG"),
+            Err(e) => tracing::warn!(error = %e, path = %path.display(), "screenshot: failed to write PNG"),
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("screenshot".into()).spawn(write) {
+        tracing::warn!(error = %e, "screenshot: could not spawn writer thread");
+    }
+}
+
 /// Saves a frame read back by [`read_back`] (8-bit color only).
 pub(crate) fn save_read_back(
     frame: u64,
@@ -452,7 +567,7 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 
 /// Whether the targets, cells and bytes of what is recorded now (`window`:
 /// the frame the next present shows) are dumped: a capture asked for on
-/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` set
+/// demand ([`key`], the file `now`), or with `LARP_DUMP_TARGETS` on
 /// every captured frame ([`recorded`]).
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
@@ -460,8 +575,7 @@ fn dumped(window: u64) -> bool {
     // `recorded` first: its `listed` is what finds the file.
     recorded(window).is_some_and(|frame| {
         folder().is_some()
-            && (on_demand(frame)
-                || *ALL.get_or_init(|| std::env::var_os("LARP_DUMP_TARGETS").is_some()))
+            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 
@@ -1329,6 +1443,30 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             }
             return Some(out);
         }
+        // B5G6R5, B5G5R5A1 and B4G4R4A4 store blue in the low bits.
+        85 | 86 | 115 => {
+            let (rb_bits, green_bits) = match format {
+                85 => (5, 6),
+                86 => (5, 5),
+                _ => (4, 4),
+            };
+            let unorm8 = |value: u16, bits: u32| {
+                let max = (1u16 << bits) - 1;
+                (((value & max) * 255 + max / 2) / max) as u8
+            };
+            for y in 0..h {
+                for x in 0..w {
+                    let word = u16_at(px(x, y, 2), 0);
+                    out.extend([
+                        unorm8(word >> (rb_bits + green_bits), rb_bits),
+                        unorm8(word >> rb_bits, green_bits),
+                        unorm8(word, rb_bits),
+                        255,
+                    ]);
+                }
+            }
+            return Some(out);
+        }
         23..=25 | 89 => (4, Box::new(move |b| {
             let v = u32_at(b, 0);
             [(v & 0x3ff) as f32, (v >> 10 & 0x3ff) as f32, (v >> 20 & 0x3ff) as f32]
@@ -1483,6 +1621,21 @@ const GRID: u32 = 4;
 const SLOT: u64 = 512;
 
 #[cfg(feature = "diagnostics")]
+/// Whether [`probe`] may copy from a resource: a single-sampled,
+/// non-degenerate TEXTURE2D of one of the 8-bit colour formats the grid's
+/// 256-byte footprints name. The guards [`probe_cells`] applies before it
+/// copies a pixel box: a multisampled, 3D or volume resource, or one under
+/// 64 pixels on a side, is a validation error (device removal on strict
+/// drivers) at `CopyTextureRegion`.
+fn probeable(format: i32, samples: u32, dimension: i32, width: u64, height: u64) -> bool {
+    matches!(format, 27..=29 | 87 | 90 | 91)
+        && samples == 1
+        && dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+        && width >= 64
+        && height >= 64
+}
+
+#[cfg(feature = "diagnostics")]
 /// Records copies of a grid of pixels of `texture` (8-bit color, in the
 /// copy-source state) into a readback buffer, to tell black frames.
 pub(crate) fn probe(
@@ -1492,7 +1645,7 @@ pub(crate) fn probe(
 ) -> Option<ID3D12Resource> {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    if !matches!(d.Format.0, 27..=29 | 87 | 90 | 91) {
+    if !probeable(d.Format.0, d.SampleDesc.Count, d.Dimension.0, d.Width, d.Height as u64) {
         return None;
     }
     let desc = D3D12_RESOURCE_DESC {
@@ -1605,4 +1758,65 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod packed_bgr_tests {
+    #[test]
+    fn packed_bgr_targets_preserve_color_and_skip_row_padding() {
+        // Each 2x2 target has red, green, blue and a mixed color. The first
+        // row has a padding word, and alpha bits do not affect the RGB dump.
+        for (format, words, mixed) in [
+            (85, [0xf800u16, 0x07e0, 0x001f, 0x8408], [132, 130, 66, 255]),
+            (86, [0x7c00, 0x03e0, 0x801f, 0xc208], [132, 132, 66, 255]),
+            (115, [0x0f00, 0x00f0, 0xf00f, 0xf841], [136, 68, 17, 255]),
+        ] {
+            let [red, green, blue, blend] = words;
+            let rows = [red, green, 0xcafe, blue, blend]
+                .map(u16::to_le_bytes)
+                .concat();
+            let expected = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], mixed].concat();
+            assert_eq!(
+                super::to_rgba(format, 2, 2, 6, &rows),
+                Some(expected),
+                "format {format}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod probe_shape_tests {
+    use super::probeable;
+
+    const TEXTURE2D: i32 = 3;
+    const TEXTURE1D: i32 = 2;
+    const TEXTURE3D: i32 = 4;
+
+    #[test]
+    fn probe_rejects_shapes_copy_texture_region_cannot_read() {
+        // Multisampled (SampleDesc.Count > 1).
+        assert!(!probeable(27, 2, TEXTURE2D, 1920, 1080), "2x MSAA target");
+        assert!(!probeable(27, 4, TEXTURE2D, 1920, 1080), "4x MSAA target");
+        // Non-TEXTURE2D.
+        assert!(!probeable(27, 1, TEXTURE1D, 1920, 1080), "1D texture");
+        assert!(!probeable(27, 1, TEXTURE3D, 1920, 1080), "3D texture");
+        assert!(!probeable(27, 1, 0, 1920, 1080), "buffer");
+        // Degenerate extents (the pixel box would fall outside).
+        assert!(!probeable(27, 1, TEXTURE2D, 63, 1080), "width 63");
+        assert!(!probeable(27, 1, TEXTURE2D, 1920, 0), "height 0");
+        assert!(!probeable(27, 1, TEXTURE2D, 0, 0), "zero-sized");
+        // Formats outside the 8-bit colour set the footprints name.
+        assert!(!probeable(0, 1, TEXTURE2D, 1920, 1080), "R32G32B32A32_FLOAT");
+    }
+
+    #[test]
+    fn probe_still_accepts_single_sampled_texture2d_targets() {
+        // The formats the pre-fix check accepted, single-sampled and at
+        // least 64 on a side: still probed.
+        for format in [27i32, 28, 29, 87, 90, 91] {
+            assert!(probeable(format, 1, TEXTURE2D, 1920, 1080), "format {format}");
+            assert!(probeable(format, 1, TEXTURE2D, 64, 64), "format {format} at 64x64");
+        }
+    }
 }

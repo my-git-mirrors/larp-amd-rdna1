@@ -19,13 +19,6 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
-/// Where a mesh program run as compute writes its outputs (`u0`-`u2`) and
-/// the fallback vertex shader reads them (`t0`-`t2`).
-pub const MESH_OUT_SPACE: u32 = 2;
-/// Register-space shift for a mesh program lowered as compute so its
-/// user-data, root views and static samplers stay disjoint from the
-/// pixel stage's spaces in a shared root signature.
-pub const MESH_COMPUTE_SPACES: u32 = 8;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -218,6 +211,15 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
+/// every other user-data read of a graphics stage adds it to its row
+/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// row is one the driver cannot know when it compiles the program: NVIDIA
+/// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
+/// values for some reads of root constants at a row the code names, in pixel
+/// programs of mesh-shader pipelines (objects drawn black or flashing). The
+/// same rows read at an unknown row are always right.
+pub const USER_ZERO: u32 = 0x10a;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -311,13 +313,6 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
-    /// Mesh program lowered as compute, writing its outputs to `u0`-`u2` in
-    /// [`MESH_OUT_SPACE`] (for hosts without hardware mesh shaders).
-    pub mesh_as_compute: bool,
-    /// Handles of `u0`-`u2` in [`MESH_OUT_SPACE`], by register.
-    mesh_out: [Option<V>; 3],
-    /// Handles of `t0`-`t2` in [`MESH_OUT_SPACE`], by register.
-    mesh_in: [Option<V>; 3],
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -415,9 +410,6 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
-            mesh_as_compute: false,
-            mesh_out: [None; 3],
-            mesh_in: [None; 3],
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -445,20 +437,12 @@ impl Shader {
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves"),
+            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
+            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
         };
         let counter = if group > 64 {
-            if self.lds_dwords == 0 && self.lds.is_none() {
-                self.lds_dwords = 1;
-                Some((self.lds(), 0, mode))
-            } else {
-                // (a dword of its own beside the program's group memory)
-                let i32t = self.t.i32;
-                let arr = self.m.array(1, i32t);
-                let g = self.m.global("lds_pairs", arr, 3);
-                Some((g, 0, mode))
-            }
+            self.lds_dwords = 1;
+            Some((self.lds(), 0, mode))
         } else {
             None
         };
@@ -504,7 +488,8 @@ impl Shader {
         // project's pull requests 526 and 542 measured the same on an RTX
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
-        let bounded: Vec<V>;
+        let mut bounded_stack = [V::Const(0); 16];
+        let bounded_heap: Vec<V>;
         let args = match opcode {
             // rawBufferLoad, rawBufferStore: bytes. bufferLoad, bufferStore:
             // elements of at most 16 bytes. atomicCompareExchange, atomicBinOp:
@@ -516,39 +501,45 @@ impl Shader {
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     let last = self.m.i32(most);
                     let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last]);
-                    let mut all = args.to_vec();
-                    all[at] = v;
-                    bounded = all;
-                    &bounded[..]
+                    if args.len() <= bounded_stack.len() {
+                        bounded_stack[..args.len()].copy_from_slice(args);
+                        bounded_stack[at] = v;
+                        &bounded_stack[..args.len()]
+                    } else {
+                        let mut all = args.to_vec();
+                        all[at] = v;
+                        bounded_heap = all;
+                        &bounded_heap[..]
+                    }
                 } else {
                     args
                 }
             }
             _ => args,
         };
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
-    }
-
-    pub(crate) fn space_shift(&self) -> u32 {
-        if self.mesh_as_compute { MESH_COMPUTE_SPACES } else { 0 }
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
-        let space = USER_DATA_SPACE + self.space_shift();
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
-            self.m.i32(space),
+            self.m.i32(USER_DATA_SPACE),
             self.m.i8(2), // CBV
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -573,8 +564,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let space = ROOT_CBV_SPACE + self.space_shift();
-        let bind = [r, r, self.m.i32(space), self.m.i8(2)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -597,8 +587,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let space = ROOT_CBV_SPACE + self.space_shift();
-        let bind = [r, r, self.m.i32(space), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -623,8 +612,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let space = ROOT_CBV_SPACE + self.space_shift();
-        let bind = [r, r, self.m.i32(space), self.m.i8(0)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -650,8 +638,7 @@ impl Shader {
             return h;
         }
         let r = self.m.i32(u32::from(slot));
-        let space = ROOT_CBV_SPACE + self.space_shift();
-        let bind = [r, r, self.m.i32(space), self.m.i8(1)];
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
         let f = self.m.bool(false);
         let block = self.entry;
@@ -669,48 +656,13 @@ impl Shader {
         h
     }
 
-    /// Mesh-as-compute output buffer `u<register>` in [`MESH_OUT_SPACE`].
-    pub fn mesh_out_handle(&mut self, register: u8) -> V {
-        if let Some(h) = self.mesh_out[usize::from(register)] {
-            return h;
-        }
-        let r = self.m.i32(u32::from(register));
-        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(1)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
-        let block = self.entry;
-        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
-        let h = self.annotate(block, h, 11 | 0x1000, 0);
-        self.flags |= flags::RAW_BUFFERS;
-        self.mesh_out[usize::from(register)] = Some(h);
-        h
-    }
-
-    /// Mesh-as-compute passthrough vertex shader input `t<register>` in [`MESH_OUT_SPACE`].
-    pub fn mesh_in_handle(&mut self, register: u8) -> V {
-        if let Some(h) = self.mesh_in[usize::from(register)] {
-            return h;
-        }
-        let r = self.m.i32(u32::from(register));
-        let bind = [r, r, self.m.i32(MESH_OUT_SPACE), self.m.i8(0)];
-        let bind = self.m.aggregate(self.t.bind, &bind);
-        let f = self.m.bool(false);
-        let block = self.entry;
-        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
-        let h = self.annotate(block, h, 11, 0);
-        self.flags |= flags::RAW_BUFFERS;
-        self.mesh_in[usize::from(register)] = Some(h);
-        h
-    }
-
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
-        let space = SAMPLER_SPACE + self.space_shift();
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
-            self.m.i32(space),
+            self.m.i32(SAMPLER_SPACE),
             self.m.i8(3), // sampler
         ];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -756,31 +708,6 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
-        // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
-        // index without the non-uniform mark is read as one value for the wave first, ahead of
-        // the clamps below, so the driver makes the handle from a scalar (a tester's
-        // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
-        // that faulted; nothing for a constant). Other programs are left as they are: there such
-        // an index is often a lane's own (a compute program's thread), and the first lane's value
-        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
-        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
-        // RX 7800 XT while the pipelines were made.
-        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
-        // hold different indices without the mark) have every non-constant index marked.
-        let nonuniform = nonuniform
-            || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
-            && self.pixel
-            && !nonuniform
-            && !matches!(index, V::Const(_))
-            && !super::lower::in_lane_pairs()
-        {
-            self.flags |= flags::WAVE_OPS;
-            let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
-        } else {
-            index
-        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -876,13 +803,6 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
-        if self.mesh_as_compute {
-            self.mesh = None;
-            self.inputs.clear();
-            self.outputs.clear();
-            self.prims.clear();
-        }
-        let shift = self.space_shift();
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -916,8 +836,6 @@ impl Shader {
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
-            || self.mesh_in.iter().any(Option::is_some)
-            || self.mesh_out.iter().any(Option::is_some)
         {
             let empty = self.m.md_str("");
             let mut cbvs = None;
@@ -931,7 +849,7 @@ impl Shader {
                     Some(i32c(&mut self, 0)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, USER_DATA_SPACE + shift)),
+                    Some(i32c(&mut self, USER_DATA_SPACE)),
                     Some(i32c(&mut self, 0)),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, ud_size)),
@@ -940,7 +858,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: USER_DATA_SPACE + shift,
+                    space: USER_DATA_SPACE,
                     register: 0,
                     dxil_kind: 13,
                 });
@@ -954,7 +872,7 @@ impl Shader {
                     Some(i32c(&mut self, cbv_list.len() as u32)),
                     Some(self.m.md_value(u)),
                     Some(empty),
-                    Some(i32c(&mut self, ROOT_CBV_SPACE + shift)),
+                    Some(i32c(&mut self, ROOT_CBV_SPACE)),
                     Some(i32c(&mut self, u32::from(slot))),
                     Some(i32c(&mut self, 1)),
                     Some(i32c(&mut self, 65536)),
@@ -963,7 +881,7 @@ impl Shader {
                 cbv_list.push(Some(self.m.md_node(ops)));
                 bindings.push(Binding {
                     kind: 2,
-                    space: ROOT_CBV_SPACE + shift,
+                    space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
                     dxil_kind: 13,
                 });
@@ -972,7 +890,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.mesh_in.iter().any(Option::is_some) {
+            if !self.root_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -995,7 +913,7 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE + shift)),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, shape)),
@@ -1005,38 +923,15 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
-                        space: ROOT_CBV_SPACE + shift,
+                        space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: shape,
-                    });
-                }
-                for r in 0..self.mesh_in.len() as u8 {
-                    if self.mesh_in[usize::from(r)].is_none() {
-                        continue;
-                    }
-                    let ops = vec![
-                        Some(i32c(&mut self, list.len() as u32)),
-                        Some(self.m.md_value(u)),
-                        Some(empty),
-                        Some(i32c(&mut self, MESH_OUT_SPACE)),
-                        Some(i32c(&mut self, u32::from(r))),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(i32c(&mut self, 0)),
-                        None,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 4,
-                        space: MESH_OUT_SPACE,
-                        register: u32::from(r),
-                        dxil_kind: 11,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.mesh_out.iter().any(Option::is_some) {
+            if !self.root_uavs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1053,7 +948,7 @@ impl Shader {
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, ROOT_CBV_SPACE + shift)),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
                         Some(i32c(&mut self, 11)),
@@ -1065,33 +960,8 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 7,
-                        space: ROOT_CBV_SPACE + shift,
+                        space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
-                    });
-                }
-                for r in 0..self.mesh_out.len() as u8 {
-                    if self.mesh_out[usize::from(r)].is_none() {
-                        continue;
-                    }
-                    let ops = vec![
-                        Some(i32c(&mut self, list.len() as u32)),
-                        Some(self.m.md_value(u)),
-                        Some(empty),
-                        Some(i32c(&mut self, MESH_OUT_SPACE)),
-                        Some(i32c(&mut self, u32::from(r))),
-                        Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
-                        Some(no),
-                        Some(no),
-                        Some(no),
-                        None,
-                    ];
-                    list.push(Some(self.m.md_node(ops)));
-                    bindings.push(Binding {
-                        kind: 7,
-                        space: MESH_OUT_SPACE,
-                        register: u32::from(r),
                         dxil_kind: 11,
                     });
                 }
@@ -1109,7 +979,7 @@ impl Shader {
                         Some(i32c(&mut self, n)),
                         Some(self.m.md_value(u)),
                         Some(empty),
-                        Some(i32c(&mut self, SAMPLER_SPACE + shift)),
+                        Some(i32c(&mut self, SAMPLER_SPACE)),
                         Some(i32c(&mut self, n)),
                         Some(i32c(&mut self, 1)),
                         // Sampler kind: 1 comparison.
@@ -1119,7 +989,7 @@ impl Shader {
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 1,
-                        space: SAMPLER_SPACE + shift,
+                        space: SAMPLER_SPACE,
                         register: n,
                         dxil_kind: 14,
                     });
@@ -1265,11 +1135,11 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
-        if kind == 0 && super::lower::defer_pixel_discards() {
-            self.m.unify_pixel_discards();
-        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if kind == 0 && super::defer_pixel_discards() {
+            self.m.unify_pixel_discards();
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1396,6 +1266,80 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::bitcode::{Bin, Term};
+
+    fn slow_op(
+        s: &mut Shader,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        let mut params = vec![s.t.i32];
+        params.extend(args.iter().map(|&a| s.m.type_of(a)));
+        let fty = s.m.func_ty(ret, params);
+        s.m.ptr(fty);
+        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let mut all = vec![s.m.i32(opcode)];
+        all.extend(args);
+        s.m.call(block, f, all)
+    }
+
+    fn build_shader(use_fast: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let undef = s.m.undef(s.t.i32);
+        let four = s.m.i32(4);
+        let mask = s.m.i8(15);
+        let i32t = s.t.i32;
+        let res_ret = s.t.res_ret;
+        let voidt = s.t.void;
+        let mut acc = zero;
+        for step in 0..16u32 {
+            let off = s.m.i32(step * 4);
+            let loaded = if use_fast {
+                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+            } else {
+                let last = s.m.i32(0x7fff_ffc0);
+                let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, clamped, undef, mask, four])
+            };
+            let v0 = s.m.extract(b, loaded, 0);
+            let sum = if use_fast {
+                s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            } else {
+                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+            };
+            acc = s.m.bin(b, Bin::Add, sum, one);
+        }
+        let store_off = s.m.i32(64);
+        if use_fast {
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+        } else {
+            let last = s.m.i32(0x7fff_ffc0);
+            let clamped = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[store_off, last]);
+            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, clamped, undef, acc, acc, acc, acc, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    #[test]
+    fn shader_op_fast_path_matches_slow_path_bit_exact() {
+        assert_eq!(build_shader(true), build_shader(false));
     }
 }
 

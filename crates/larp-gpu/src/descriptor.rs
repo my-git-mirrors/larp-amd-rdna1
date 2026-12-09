@@ -309,63 +309,6 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// The host textures of title textures the title released, until the host slots that still show them are
-/// made null ([`released`]). Held here so no new resource takes their address before that.
-static RELEASED: std::sync::Mutex<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// The title released a texture whose host copy is `texture`. A host slot holds the resource it shows until the
-/// title writes the slot again (`host::HostHeap::keep`), but at a frame reset (a respawn, an upscaler change in
-/// F10) the title makes its render targets anew in other slots and never writes the old ones again: they held a
-/// whole frame's targets of the old size (some 100, 0.4 to 0.9 GB on the card) for the rest of the run, and near
-/// the card's budget the driver moved hot resources to the PC's memory (2 to 8 fps until a restart; larp-amd
-/// issues 369, 389, 351). Such slots are made null, as they were before their view was made, a few seconds later
-/// on a thread of their own (`host::HostHeap::unmake_released`): a slot the title uses again is made again.
-pub(crate) fn released(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
-    static THREAD: std::sync::Once = std::sync::Once::new();
-    RELEASED.lock().unwrap_or_else(|e| e.into_inner()).push(texture.clone());
-    THREAD.call_once(|| {
-        let _ = std::thread::Builder::new().name("larp-released-slots".into()).spawn(|| loop {
-            std::thread::sleep(std::time::Duration::from_secs(2));
-            let gone = std::mem::take(&mut *RELEASED.lock().unwrap_or_else(|e| e.into_inner()));
-            if gone.is_empty() {
-                continue;
-            }
-            let _ = let_go_released(&gone);
-            // (The slots' references were retired by the unmaking; these go now.)
-            drop(gone);
-        });
-    });
-}
-
-/// Makes null the host slots of every shader heap that show one of `gone`; how many.
-fn let_go_released(gone: &[windows::Win32::Graphics::Direct3D12::ID3D12Resource]) -> u32 {
-    use windows::core::Interface;
-    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let ptrs: std::collections::HashSet<usize> = gone.iter().map(|t| t.as_raw() as usize).collect();
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut n = [0, 0];
-    for &(_, _, heap) in heaps.iter() {
-        // SAFETY: registered heaps are live (removed when dropped, under the write lock this read holds off).
-        if let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get() {
-            let [made, unmade] = host.unmake_released(&ptrs);
-            n[0] += made;
-            n[1] += unmade;
-        }
-    }
-    drop(heaps);
-    // (A frame reset lets go of a hundred or so: said for the first few such.)
-    if n[0] >= 16 && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
-        tracing::info!(
-            slots = n[0],
-            not_counted_made = n[1],
-            textures = gone.len(),
-            "descriptors: host slots that showed textures the title released made null"
-        );
-    }
-    n[0]
-}
-
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
@@ -640,13 +583,25 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Uses 2 independent 64-bit lanes over
+/// paired u32 words to cut serial multiply latency ~4x vs word-by-word.
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h0 = u64::from(shape.0);
+    let mut h1 = K;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K);
+        h1 = (h1 ^ w1).wrapping_mul(K);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 29;
+        i += 2;
     }
+    let mut h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K);
+    h ^= h >> 29;
     h
 }
 
@@ -665,7 +620,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 11;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -876,6 +831,55 @@ fn ownerless_cap() -> usize {
     })
 }
 
+/// How full the views' table is, for [`fill_line`]: placed views' shapes
+/// numbered, table entries of views without a resource kept, and placed
+/// views since the last line that found the shapes full (each took
+/// [`VIEWS`]' lock to become such an entry). Written under that lock, on
+/// the paths that number a new shape or make a new entry only.
+static FILL: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// Whether the shapes have been full, and the entries without a resource at
+/// their cap, yet: each is told once.
+static FILL_TOLD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+
+/// Tells once that `FILL_TOLD[which]` has happened.
+fn tell_once(which: usize, text: impl FnOnce() -> String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !FILL_TOLD[which].load(Relaxed) && !FILL_TOLD[which].swap(true, Relaxed) {
+        tracing::warn!("{}", text());
+    }
+}
+
+/// Whether a line kept to one every `every` ms is due at `now`: the first
+/// caller at or past `next` moves it on.
+fn due(next: &std::sync::atomic::AtomicU64, now: u64, every: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let at = next.load(Relaxed);
+    now >= at && next.compare_exchange(at, now + every, Relaxed, Relaxed).is_ok()
+}
+
+/// The text of [`fill_line`].
+fn fill_text(shapes: u64, ownerless: u64, cap: usize, full: u64) -> String {
+    let cap = if cap == 0 { "no cap".to_owned() } else { format!("cap {cap}") };
+    format!(
+        "views' table: placed views' shapes {shapes} of {SHAPES} ({:.1}%); entries without a resource {ownerless} \
+         ({cap}); placed views that found the shapes full since the last line: {full}",
+        shapes as f64 * 100.0 / SHAPES as f64,
+    )
+}
+
+/// One line every five minutes (all builds) on how full the views' table
+/// is: a long session slows as the shapes of placed views fill and new
+/// placed views then become entries under [`VIEWS`]' lock.
+pub(crate) fn fill_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !due(&NEXT, crate::host::now_ms(), 300_000) {
+        return;
+    }
+    let text = fill_text(FILL[0].load(Relaxed), FILL[1].load(Relaxed), ownerless_cap(), FILL[2].swap(0, Relaxed));
+    tracing::info!("{text}");
+}
+
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
@@ -886,12 +890,15 @@ impl Views {
             Err(place) => place,
         };
         if self.shapes >= SHAPES {
+            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
             return None;
         }
         let at = self.shapes;
         let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
+        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
         SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
@@ -911,9 +918,11 @@ impl Views {
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
+                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
                 let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
                 self.free_ownerless(i, generation);
             }
+            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
         words
     }
@@ -991,38 +1000,6 @@ fn words_for(view: View) -> [u32; 2] {
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
-}
-
-/// Every build's memory line (`crate::shadow::memory_line`), once a minute:
-/// the placed views' shapes numbered and how many there can be, the views
-/// table's entries, the entries it has room for, those free for reuse, the
-/// entries of views without a resource kept under [`ownerless_cap`], that
-/// cap, and the bytes of an entry. Only lengths, read under [`VIEWS`]' lock
-/// (no walk over the entries, unlike [`views_kept`]): a placed view that gets
-/// no shape (the shapes full) is an entry of the table, which then doubles
-/// its room (`memory allocation of 4563402752 bytes failed` is 2^25 entries
-/// of 136 bytes).
-pub(crate) fn views_counts() -> [u64; 8] {
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-    [
-        views.shapes as u64,
-        SHAPES as u64,
-        views.list.len() as u64,
-        views.list.capacity() as u64,
-        views.free.len() as u64,
-        views.ownerless.len() as u64,
-        ownerless_cap() as u64,
-        size_of::<(View, u32)>() as u64,
-    ]
-}
-
-#[cfg(test)]
-#[test]
-fn the_views_counts_are_lengths_within_their_room() {
-    let [shapes, most, entries, room, free, ownerless, _cap, bytes] = views_counts();
-    assert!(shapes <= most && entries <= room && free <= entries && ownerless <= entries);
-    assert_eq!(most, 1 << 22);
-    assert_eq!(bytes, 136, "an entry of the views table (4563402752 = 2^25 entries)");
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1329,9 +1306,23 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
+/// Times [`read_record`] reads again before it sleeps 1 ms between reads.
+///
+/// A write is a few stores, so a reader that finds one under way for longer
+/// than this (tens of microseconds) meets a writer that is not running: one
+/// preempted between its count and its stores. Spinning on then can keep
+/// the writer's core taken, and a yield gives it only to threads ready on
+/// the reader's own processor, so the reader sleeps and lets the writer
+/// finish. 32 was too few: ordinary writes to other slots of the stripe
+/// then put recording threads to sleep, frame-time spikes of 50 to 100 ms
+/// (as measured on Windows).
+const READ_SPINS: u32 = 2048;
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
-/// ([`Stripe`]).
+/// ([`Stripe`]). Reads again while a write of the stripe is under way, at
+/// most [`READ_SPINS`] times while the stripe's count stays the same, then
+/// 1 ms apart.
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
@@ -1339,11 +1330,19 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::{hint::spin_loop, thread::sleep};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    let mut spins_left = READ_SPINS;
+    let mut seen = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
+        // The stripe moved since the last look: a writer is running, so
+        // the next write it meets gets the spins anew. Only a count that
+        // stays put (a writer stopped mid-write) runs them out.
+        if seen != Some(before) {
+            seen = Some(before);
+            spins_left = READ_SPINS;
+        }
         if before.is_multiple_of(STRIPE_DONE) {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
@@ -1957,7 +1956,27 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_placed_desc, shape_of};
+    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn fill_line_is_due_once_per_interval() {
+        let next = std::sync::atomic::AtomicU64::new(0);
+        assert!(due(&next, 10, 300_000));
+        assert!(!due(&next, 10, 300_000));
+        assert!(!due(&next, 300_009, 300_000));
+        assert!(due(&next, 300_010, 300_000));
+        assert!(!due(&next, 300_011, 300_000));
+    }
+
+    #[test]
+    fn fill_text_names_counts_and_cap() {
+        let full = fill_text(SHAPES as u64, 1 << 20, 1 << 20, 42);
+        assert!(full.contains(&format!("shapes {SHAPES} of {SHAPES} (100.0%)")), "{full}");
+        assert!(full.contains("entries without a resource 1048576 (cap 1048576)"), "{full}");
+        assert!(full.ends_with("since the last line: 42"), "{full}");
+        let empty = fill_text(0, 0, 0, 0);
+        assert!(empty.contains("(0.0%)") && empty.contains("(no cap)"), "{empty}");
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
