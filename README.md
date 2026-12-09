@@ -8,7 +8,8 @@
 
 ## Branches
 
-- **`rt-off`** (default): RDNA 1 no-RT mode — hardware-free mesh shader emulation, `SV_Barycentrics` fallbacks, miss-only shadow-ray replacements, and screen-space + asymmetric room-memory GI/reflection/haze stand-in.
+- **`rt-off`** (default): Fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (`amd-4.6.1`) + RDNA 1 no-RT mode — hardware-free mesh shader emulation, `SV_Barycentrics` fallbacks, miss-only shadow-ray replacements, and screen-space + asymmetric room-memory GI/reflection/haze stand-in. See [CHANGES.md](CHANGES.md).
+- **`rt-off-xmem`**: Merges [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) (`1.6.1` / `larpcity/larp v1.3.0`) + the full 4-pillar RDNA 1 no-RT compatibility layer. See `CHANGES.md` on that branch.
 
 ---
 
