@@ -6076,7 +6076,7 @@ impl State {
         self.quad_classed = saved_quad_classed;
         self.quad_bits = saved_quad_bits;
         if topo_changed && self.topology_set {
-            self.set_topology(list, self.topology);
+            emit_topology(list, self.topology);
         }
     }
 
