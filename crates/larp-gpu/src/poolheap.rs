@@ -57,7 +57,7 @@
 //! was stored first) leaves nothing behind.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -225,9 +225,36 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// `LARP_ALIAS_NO_COLOR_RT`: exclude color render targets (`ALLOW_RENDER_TARGET`)
+/// from the alias pool so RADV DCC / fast-clear metadata never produces colored
+/// speck artifacts across aliased color RTs, while still aliasing depth targets,
+/// UAV textures, and buffers to save VRAM. Default: `true` on Wine/Proton + AMD,
+/// `false` elsewhere (set `=0` or `=1` to override).
+fn skip_color_rt() -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    *SKIP.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_ALIAS_NO_COLOR_RT") {
+            match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "on" | "true" | "yes" => return true,
+                "0" | "off" | "false" | "no" => return false,
+                _ => {}
+            }
+        }
+        crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd())
+    })
+}
+
+fn is_color_rt(desc: &D3D12_RESOURCE_DESC) -> bool {
+    desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET).0 != 0
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
+        return None;
+    }
+    if skip_color_rt() && is_color_rt(desc) {
         return None;
     }
     let placement = crate::regions::pool_placements();
@@ -313,9 +340,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     }
     .is_ok()
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+    let exclude_color_rt = skip_color_rt();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if exclude_color_rt && is_color_rt(&m.desc) {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
         for page in under(address, m.end) {
@@ -487,4 +518,37 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+
+    #[test]
+    fn color_rt_filter_excludes_only_render_target_textures() {
+        let rt = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let ds = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            ..Default::default()
+        };
+        let uav = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let buf = buffer_desc(65536);
+
+        assert!(is_color_rt(&rt));
+        assert!(!is_color_rt(&ds));
+        assert!(!is_color_rt(&uav));
+        assert!(!is_color_rt(&buf));
+    }
 }

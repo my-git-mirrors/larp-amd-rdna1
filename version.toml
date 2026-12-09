@@ -4,7 +4,7 @@
 [fork]
 name = "larp-amd-rdna1"
 version = "0.2.0"
-channel = "rt-off-xmem"
+channel = "rt-off-freaky"
 
 [base]
 name = "larp"
@@ -13,7 +13,7 @@ version = "1.3.0"
 commit = "437167f"
 
 [[merged]]
-name = "xmem"
-repo = "DekompileDisDih/larp-xmem"
-version = "1.6.1"
-commit = "7312db6"
+name = "freaky"
+repo = "freaky-larp-group/freaky-larp"
+version = "2.0.0"
+commit = "abf32ef"
