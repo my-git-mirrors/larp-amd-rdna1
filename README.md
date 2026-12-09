@@ -1,83 +1,78 @@
-# larp-amd
+# larp-amd-rdna1
 
-larp is a compatibility layer that runs Xbox Series titles natively on Windows, from files you supply. **larp-amd** is a fork of it that runs well on **AMD Radeon** cards (RX 6000, RX 7000, RX 9000), and it works on NVIDIA and Intel too.
+**larp-amd-rdna1** is a fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) adding native **AMD RDNA 1 (Radeon RX 5000 series — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT)** compatibility to larp (the Xbox Series compatibility layer), while keeping full support for RDNA 2 / 3 / 4, NVIDIA, and Intel GPUs.
 
-**This repository contains no game files, code or assets.** You supply your own. larp-amd is not affiliated with or endorsed by any game developer or publisher.
+**This repository contains no game files, code or assets.** You supply your own. `larp-amd-rdna1` is not affiliated with or endorsed by any game developer or publisher.
 
-**[⬇ Download the latest release](https://github.com/iceboerg00/larp-amd/releases/latest)** — one zip, ready to run.
+---
+
+## Branches
+
+- **`rt-off`** (default): RDNA 1 no-RT mode (**Mode A**) — hardware-free mesh shader emulation, `SV_Barycentrics` fallbacks, miss-only shadow-ray replacements, and screen-space + asymmetric room-memory GI/reflection/haze stand-in.
+
+---
+
+## What larp-amd-rdna1 adds over larp-amd
+
+AMD RDNA 1 (GFX10.1 / Navi 10/12/14) lacks three D3D12 hardware features that Xbox Series titles expect: **Mesh Shaders**, **`SV_Barycentrics`**, and **DXR Tier 1.1 (inline ray tracing)**. `larp-amd-rdna1` bridges all three automatically on GPUs without them:
+
+1. **Mesh-as-Compute + 3-Phase Batching:** Lowers mesh shaders to compute shaders + passthrough vertex shaders with 128-bit aligned VMEM loads/stores, a shared 160 MiB scratch ring buffer, and 3-phase batched deferred draw execution (synchronous stage capture, batched indirect conversion, single compute-to-graphics barrier, uninterrupted render pass).
+2. **`SV_Barycentrics` & Weighted Interpolation Fallback:** Probes `OPTIONS3::BarycentricsSupported`, enables `bary_approx` by default on non-barycentric GPUs (`LARP_BARY_APPROX=0` overrides), matches `LARP_BARY` register rows across VS/GS/PS (including `SV_IsFrontFace`), and falls back cleanly for weighted-barycentric pixel shaders.
+3. **No-RT Lighting, Reflections & Indoor Haze (`rt-off` / Mode A):**
+   - Embedded `-DLARP_NO_RT=1` miss-only variants of the 5 `CS_TraceShadowRays_*` replacement shaders restore direct indoor ceiling lights and local-light shadow masks without DXR 1.1.
+   - 9 screen-space ambient GI, reflection-miss, sky-probe, and volumetric haze stand-in hooks (`ambient.rs`) with LDS-tiled Wave64 gather, bright-weighted room irradiance, and asymmetric slow-decay room memory so turning away from lights stays naturally lit.
+   - Unbuilt RT BVH walkers use a zero-stall empty-ready path.
+4. **FSR 3.1.6 AA, 8 GB VRAM & Overlay Tuning:**
+   - Fixes typeless depth/stencil usage flags passed to FidelityFX/FSR 3.1.6.
+   - Adds `ultra quality` (`0.77`) alongside `native`, `quality`, `balanced`, `performance`, and `ultra performance` modes.
+   - Auto-caps kept texture mip levels at `512 MiB` on `<= 8 GiB` VRAM cards (`LARP_KEPT_MIPS_MB=off` disables) to prevent PCIe shared-RAM spill on 8 GB RX 5700 / 5700 XT cards.
+   - Includes all upstream `larp-amd` **4.6.1** improvements (Linux/Wine/RADV `LARP_NO_LIVE_QUADS` fix, automatic game TAA bypass under FSR, auto-lowered stream budget on `< 10 GiB` cards, 5 GPU/CPU submission optimizations, AMD Anti-Lag 2, FSR & XeSS frame generation, Hor+ ultrawide).
 
 ---
 
 ## Quick start
 
-1. **Unpack** the zip into a new, empty folder. Updating? Use a new folder too and copy your old `data\` folder into it (your saves and settings).
-2. **Open `launcher.cmd`.**
-3. On the **Start** tab: **Browse...** to the folder with your files, then press **"Use the recommended settings for this PC"**.
-4. Press **Start game**.
+1. **Unpack** a `larp-amd` release package into a folder and replace `bin\larp.exe` and `bin\shader-replace\` with the ones built from this repo.
+2. **Recommended console for 8 GB RX 5700 / 5700 XT:** **Xbox Series S** (`series-s.cmd`), with `resolution = 1920x1080` + `upscaler_mode = native` or `resolution = 2560x1440` + `upscaler_mode = quality`.
+3. The first start builds shaders for your GPU once (~10–25 minutes); later starts take seconds.
+4. In-game shortcuts: **F10** opens graphics settings (saved to `data\7952987A\settings.ini`), **F9** toggles the performance / VRAM / resolution / upscaler overlay.
 
-The first start builds the shaders for your card once. That takes 10–30 minutes, and the panel at the top counts it; nothing is frozen. Later starts take seconds.
-
-While running: **F10** opens the graphics settings (the same as the launcher's Graphics tab), **F9** shows the frame rate and memory use.
-
-| Your card | Console the launcher picks |
+| Your card | Recommended console |
 |---|---|
-| 12 GB or more | Xbox Series X: the full picture |
-| 8–10 GB | Xbox Series S: lower detail, textures one level down |
-
-Laptops and PCs with a CPU's built-in graphics: in **Windows Settings → System → Display → Graphics**, set `bin\larp.exe` to **High performance**.
+| 12 GB or more | Xbox Series X |
+| 8–10 GB (e.g. RX 5700 XT) | Xbox Series S |
 
 ---
 
-## The launcher
-
-| Tab | What is there |
-|---|---|
-| **Start** | Folder with your files, recommended settings for your PC, console, language |
-| **Graphics** | Resolution (ultrawide included), display, frame-rate cap, upscaler, frame generation, low latency, detail |
-| **Controls** | Mouse and keyboard, button prompts (key caps, PlayStation, Xbox), your keys |
-| **Problems** | One fix per symptom, expert settings apart, one button back to the defaults |
-
-Every setting says what it does under it. Options that do nothing on your card are hidden.
-
-**Frame generation:** Intel XeSS 2x by default, on every card. FSR 2x is one pick away and is then paced by AMD's own swap chain.
-
----
-
-## Something goes wrong?
+## Troubleshooting
 
 | Symptom | What to do |
 |---|---|
-| Crash while the shaders are built (RX 9000, `amdxc64.dll`) | Fixed in 4.6. Using an older build? Set **Problems → Shader wave width → 32**. |
-| Crash right after the shaders, or later: `exit -2005270523` (the graphics card lost) | Keep **Problems → GPU crash data** on: larp learns from the crash and the next start avoids it. Still happening? Send the logs. |
-| Short stutters while driving | **Problems → Pipeline wait → 8 ms** |
-| Map or pause menu stays blue (8 GB cards) | Fixed in 4.6; else set `stream_budget = default` in `options.ini` |
-| FSR frame generation stutters, flickers or shows black frames | **Problems → Frame generation pacing → larp**, and turn off AMD Adrenalin's global Anti-Lag for larp |
-| "memory allocation of ... bytes failed" | Set Windows' page file to "System managed" (larp needs about 11 GB) |
-| RX 5000, Vega or GTX 10 cards | Not supported: mesh shaders are needed (RX 6000 / RTX 2000 or newer) |
-
-**Reporting a bug:** in the launcher press **"Zip logs for a report"** (your Windows user name is taken out) and attach the zip to an [issue](https://github.com/iceboerg00/larp-amd/issues), with your card, driver version, CPU, RAM and the console you play as.
-
-> ⚠️ **Never run commands or scripts posted in issue comments**, especially lines with `iex`, `irm` or `powershell`. Bot accounts post malware here disguised as fixes. Real fixes come in a release.
+| Coloured spots on lights under Linux / Wine / Proton + RADV | Fixed in upstream 4.6.1 (`LARP_NO_LIVE_QUADS` defaults off under Wine on AMD). |
+| Tight VRAM / shared-RAM spill on 8 GB RX 5700 XT | Kept mips auto-cap at 512 MiB and stream budget auto-lowers under 10 GiB; if still tight at 1440p/4K, set `texture_detail = 1 level down` in **F10** or `stream_budget = 2500` in `options.ini`. |
+| Short stutters while driving | Set `pipeline_wait = 8` (`LARP_PIPELINE_WAIT_MS=8`). |
+| FSR frame generation stutters or flickers | Use `larp` pacing and disable Adrenalin's global Anti-Lag for `larp.exe`. |
+| "memory allocation of ... bytes failed" | Ensure your OS page file / swap has enough headroom (~11 GB). |
 
 ---
 
 ## Building from source
 
-Windows 10/11 x64, Rust (`rust-toolchain.toml` picks the version), Visual Studio 2022 C++ build tools and the Windows SDK (`dxc.exe`).
+Requires Rust (`rust-toolchain.toml`), Clang/MSVC Windows x64 toolchain, and `dxc` (DirectX Shader Compiler) on `PATH` (or via `DXC`).
 
 ```powershell
 cargo build --release -p larp
 ```
 
-Copy `target\release\larp.exe` into the `bin\` folder of a release package. Every `LARP_*` switch is listed in [docs/environment-variables.md](docs/environment-variables.md).
+Copy `target\release\larp.exe` (or `target\x86_64-pc-windows-msvc\release\larp.exe` when cross-compiling from Linux) into `bin\larp.exe`, and copy `target\shader-replace\*` into `bin\shader-replace\`. Every `LARP_*` switch is documented in [docs/environment-variables.md](docs/environment-variables.md).
 
 ---
 
 ## Credits and license
 
-- **[larp](https://github.com/larpcity/larp)** and the **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)** fork this one builds on, with their contributors.
+- **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — the upstream AMD fork that `larp-amd-rdna1` builds directly on.
+- **[larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, and their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors, the base of larp.
 - **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera) and **MrEikka/jaxe** (RX 6000 fixes).
-- Everyone whose pull requests are in larp-amd: see the [contributors](https://github.com/iceboerg00/larp-amd/graphs/contributors) and each release's notes.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
