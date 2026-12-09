@@ -176,6 +176,15 @@ pub(crate) fn presented() {
 static BUSY: AtomicU32 = AtomicU32::new(u32::MAX);
 static COPIED: AtomicU32 = AtomicU32::new(u32::MAX);
 
+/// The presented picture's 3D output size `[width, height]` in pixels.
+static OUTPUT_SIZE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+
+/// Records the current presented 3D output resolution for the panel.
+pub(crate) fn output_size(width: u32, height: u32) {
+    OUTPUT_SIZE[0].store(width, Ordering::Relaxed);
+    OUTPUT_SIZE[1].store(height, Ordering::Relaxed);
+}
+
 /// The frame line's figures of the second just counted (`host`'s meter).
 pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
     BUSY.store(
@@ -227,7 +236,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, OUTPUT_SIZE, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -524,6 +533,42 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
+            // Current resolution (render -> output when upscaling) and upscaler mode.
+            let (upscaler, scale, render, upscale) = crate::dlss::overlay_info();
+            let out = if upscaler != crate::dlss::OWN && upscale[0] > 0 && upscale[1] > 0 {
+                upscale
+            } else {
+                match [OUTPUT_SIZE[0].load(Ordering::Relaxed), OUTPUT_SIZE[1].load(Ordering::Relaxed)] {
+                    [0, _] | [_, 0] => upscale,
+                    sz => sz,
+                }
+            };
+            if out[0] > 0 && out[1] > 0 {
+                let res = if upscaler != crate::dlss::OWN && render[0] > 0 && render[1] > 0 && render != out {
+                    format!("{}x{} -> {}x{}", render[0], render[1], out[0], out[1])
+                } else {
+                    format!("{}x{}", out[0], out[1])
+                };
+                rows.push(line("Res", res, Tone::Value));
+            }
+            let mode = match scale {
+                s if s >= 0.98 => "Native",
+                s if s >= 0.72 => "Ultra Qual",
+                s if s >= 0.62 => "Quality",
+                s if s >= 0.54 => "Balanced",
+                s if s >= 0.42 => "Performance",
+                _ => "Ultra Perf",
+            };
+            let upscale_text = match upscaler {
+                crate::dlss::DLSS => format!("DLSS {mode}"),
+                crate::dlss::FSR => match crate::fsr::version(crate::ffx::Library::Amd) {
+                    Some(v) if v.len() <= 6 => format!("FSR {v} {mode}"),
+                    _ => format!("FSR {mode}"),
+                },
+                crate::dlss::DITTO => format!("DittoSR {mode}"),
+                _ => "Off (Title)".to_owned(),
+            };
+            rows.push(line("Upscale", upscale_text, Tone::Value));
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));

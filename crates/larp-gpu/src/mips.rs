@@ -1815,7 +1815,22 @@ impl Store {
             self.trim_to_limit(frame, evicted);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        let cap = kept_cap().or_else(|| {
+            if f.budget <= 8 << 30 && !kept_cap_disabled() {
+                static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::info!(
+                        mb = 512,
+                        budget_mb = f.budget >> 20,
+                        "kept mip levels: auto-capped at 512 MiB on <= 8 GiB VRAM card (LARP_KEPT_MIPS_MB=off to disable)"
+                    );
+                }
+                Some(512 << 20)
+            } else {
+                None
+            }
+        });
+        self.limit = kept_limit(Some(f.target()), cap);
         self.trim_to_limit(frame, evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1875,6 +1890,15 @@ fn kept_cap() -> Option<u64> {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
         cap
+    })
+}
+
+fn kept_cap_disabled() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        std::env::var("LARP_KEPT_MIPS_MB").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "unlimited")
+        })
     })
 }
 

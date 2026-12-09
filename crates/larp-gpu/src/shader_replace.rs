@@ -166,6 +166,16 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Container declares DXIL `RAYTRACING_TIER_1_1` (`SFI0` bit 20) or binds a structure.
+    requires_rt: bool,
+    /// Container declares DXIL `BARYCENTRICS` (`SFI0` bit 17).
+    requires_barycentrics: bool,
+}
+
+impl File {
+    fn needs_rt(&self) -> bool {
+        self.requires_rt || !self.views.is_empty() || self.heap
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -304,8 +314,90 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
     Some(file)
 }
 
+/// Embedded no-RT (`-DLARP_NO_RT=1`) replacements (1M and 2M descriptor heap layouts)
+/// for the five `CS_TraceShadowRays_*` compute shaders whose console code cannot be
+/// translated natively and whose normal replacements require DXR Tier 1.1.
+fn no_rt_files() -> &'static HashMap<(String, &'static str), File> {
+    static EMBEDDED: OnceLock<HashMap<(String, &'static str), File>> = OnceLock::new();
+    EMBEDDED.get_or_init(|| {
+        const ENTRIES: [(&str, &[u8], &[u8], &str); 5] = [
+            (
+                "002e93a6cc2aa355",
+                include_bytes!(concat!(env!("OUT_DIR"), "/002e93a6cc2aa355.compute.nort.dxil")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/002e93a6cc2aa355.compute.nort.wide.dxil")),
+                include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.interface"),
+            ),
+            (
+                "07c93bfb77fecebb",
+                include_bytes!(concat!(env!("OUT_DIR"), "/07c93bfb77fecebb.compute.nort.dxil")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/07c93bfb77fecebb.compute.nort.wide.dxil")),
+                include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.interface"),
+            ),
+            (
+                "0e64f14fae060d04",
+                include_bytes!(concat!(env!("OUT_DIR"), "/0e64f14fae060d04.compute.nort.dxil")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/0e64f14fae060d04.compute.nort.wide.dxil")),
+                include_str!("../../../shaders/replace/0e64f14fae060d04.compute.interface"),
+            ),
+            (
+                "96ccb14ef981fd85",
+                include_bytes!(concat!(env!("OUT_DIR"), "/96ccb14ef981fd85.compute.nort.dxil")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/96ccb14ef981fd85.compute.nort.wide.dxil")),
+                include_str!("../../../shaders/replace/96ccb14ef981fd85.compute.interface"),
+            ),
+            (
+                "dbdbf36298727135",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dbdbf36298727135.compute.nort.dxil")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/dbdbf36298727135.compute.nort.wide.dxil")),
+                include_str!("../../../shaders/replace/dbdbf36298727135.compute.interface"),
+            ),
+        ];
+        let build_embedded = |hash: &str, tag: &str, raw: &[u8], interface: Interface| -> Option<File> {
+            let mut bytes = raw.to_vec();
+            let c = Container::parse(&bytes).ok()?;
+            let bindings = bindings(&c).ok()?;
+            let digest = larp_shader::emit::container_digest(&bytes);
+            let digest_set = bytes[4..20] != digest;
+            if digest_set {
+                bytes[4..20].copy_from_slice(&digest);
+            }
+            Some(File {
+                path: PathBuf::from(format!("<embedded no-RT {tag}{hash}.compute.dxil>")),
+                bytes,
+                digest_set,
+                bindings,
+                views: Vec::new(),
+                heap: false,
+                interface: Some(interface),
+                wide: None,
+                od: None,
+                requires_rt: false,
+                requires_barycentrics: false,
+            })
+        };
+        let mut map = HashMap::new();
+        for (hash, raw, raw_wide, iface_text) in ENTRIES {
+            let Ok(interface) = parse_interface(iface_text) else {
+                continue;
+            };
+            let Some(mut base) = build_embedded(hash, "", raw, interface.clone()) else {
+                continue;
+            };
+            base.wide = build_embedded(hash, "wide ", raw_wide, interface).map(Box::new);
+            map.insert((hash.to_owned(), "compute"), base);
+        }
+        map
+    })
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
+    if !larp_shader::emit::host_raytracing_supported()
+        && let Some(stage_str) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0)
+        && let Some(f) = no_rt_files().get(&(hash.to_owned(), stage_str))
+    {
+        return pick_heap_variant(hash, stage_str, f);
+    }
     entry(hash, stage).and_then(|f| pick_heap_variant(hash, stage, f))
 }
 
@@ -727,6 +819,10 @@ fn views(path: &Path) -> Result<(Vec<View>, bool), String> {
 /// What an `.interface` file declares ([`Interface`]).
 fn read_interface(path: &Path) -> Result<Interface, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    parse_interface(&text)
+}
+
+fn parse_interface(text: &str) -> Result<Interface, String> {
     let mut f = Interface::default();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or_default().trim();
@@ -793,6 +889,12 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let sfi0 = c
+        .part(FourCC(*b"SFI0"))
+        .and_then(|p| p.data.get(..8))
+        .map_or(0u64, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    let requires_rt = (sfi0 & (1u64 << 20)) != 0 || bindings.iter().any(|b| b.structure);
+    let requires_barycentrics = (sfi0 & (1u64 << 17)) != 0;
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -808,6 +910,8 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        requires_rt,
+        requires_barycentrics,
     };
     Ok(((hash, stage), file))
 }
@@ -1023,58 +1127,83 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(hash, stage, base);
-    let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
-    let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
-    let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
-        let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
-            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
-        });
-        match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
-            NvidiaShadowPolicy::SkipByOverride => {
-                tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
-                return None;
-            }
-            NvidiaShadowPolicy::SkipMissingOd => {
-                if let Some(version) = ver {
-                    tracing::warn!(
-                        hash,
-                        driver = format_args!("{}.{:02}", version / 100, version % 100),
-                        "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
-                    );
-                } else {
-                    tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
-                }
-                return None;
-            }
-            NvidiaShadowPolicy::UseOd => {
-                let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
-                tracing::info!(
-                    hash,
-                    driver = %driver,
-                    "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
-                );
-                od_variant?
-            }
-            NvidiaShadowPolicy::UseO3 => {
-                if env
-                    .as_deref()
-                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
-                    && od_variant.is_none()
-                {
-                    tracing::warn!(
-                        hash,
-                        stage,
-                        "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
-                    );
-                }
-                o3_variant?
-            }
-        }
+    let file = if !larp_shader::emit::host_raytracing_supported()
+        && let Some(stage_str) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0)
+        && let Some(f) = no_rt_files().get(&(hash.to_owned(), stage_str))
+    {
+        pick_heap_variant(hash, stage_str, f)?
     } else {
-        o3_variant?
+        let base = entry(hash, stage)?;
+        let o3_variant = pick_heap_variant(hash, stage, base);
+        let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
+        let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
+        if stage == "compute" && hash == "191ecaed66eea3b1" {
+            let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+                (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+            });
+            match nvidia_shadow_policy(hash, stage, env.as_deref(), ver, blackwell, od_variant.is_some()) {
+                NvidiaShadowPolicy::SkipByOverride => {
+                    tracing::warn!(hash, "shader replacement skipped by LARP_NVIDIA_SHADOW_REPLACE override");
+                    return None;
+                }
+                NvidiaShadowPolicy::SkipMissingOd => {
+                    if let Some(version) = ver {
+                        tracing::warn!(
+                            hash,
+                            driver = format_args!("{}.{:02}", version / 100, version % 100),
+                            "shader replacement skipped on NVIDIA Blackwell 616-620 driver (nvidia-od sidecar missing; set LARP_NVIDIA_SHADOW_REPLACE=1 to force)"
+                        );
+                    } else {
+                        tracing::warn!(hash, "shader replacement skipped (nvidia-od sidecar missing)");
+                    }
+                    return None;
+                }
+                NvidiaShadowPolicy::UseOd => {
+                    let driver = ver.map_or_else(|| "override".to_owned(), |v| format!("{}.{:02}", v / 100, v % 100));
+                    tracing::info!(
+                        hash,
+                        driver = %driver,
+                        "shader replacement using -Od variant for 191ecaed66eea3b1 on NVIDIA Blackwell 616-620 driver to avoid compiler OOM (#249) while keeping shadow fixes (#1201/#1215)"
+                    );
+                    od_variant?
+                }
+                NvidiaShadowPolicy::UseO3 => {
+                    if env
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("od"))
+                        && od_variant.is_none()
+                    {
+                        tracing::warn!(
+                            hash,
+                            stage,
+                            "LARP_NVIDIA_SHADOW_REPLACE=od requested, but nvidia-od variant is missing; falling back to default replacement"
+                        );
+                    }
+                    o3_variant?
+                }
+            }
+        } else {
+            o3_variant?
+        }
     };
+    if file.needs_rt() && !larp_shader::emit::host_raytracing_supported() {
+        tracing::debug!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement skipped: requires Raytracing Tier 1.1"
+        );
+        return None;
+    }
+    if file.requires_barycentrics && !larp_shader::emit::host_barycentrics_supported() {
+        tracing::debug!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement skipped: requires SV_Barycentrics"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1182,6 +1311,12 @@ pub fn untranslated(hash: &str, stage: &str) {
 /// kind.
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
+    if file.needs_rt() && !larp_shader::emit::host_raytracing_supported() {
+        return None;
+    }
+    if file.requires_barycentrics && !larp_shader::emit::host_barycentrics_supported() {
+        return None;
+    }
     let f = file.interface.as_ref()?;
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
