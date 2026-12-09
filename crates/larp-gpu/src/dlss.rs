@@ -98,7 +98,7 @@ const DEFAULT: u32 = u32::MAX;
 /// What is asked for: the upscaler, and the render size as a part of the
 /// output size (an `f32`'s bits).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
-static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
+static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F2A_AAAB);
 
 /// What the title is answered with: the scale's bits, the upscaler above
 /// them ([`UPSCALER_SHIFT`]); nothing until the title first asks.
@@ -292,6 +292,20 @@ pub(crate) fn upscaler() -> u32 {
 /// was told anything (for the settings menu).
 pub(crate) fn on() -> bool {
     upscaler() != OWN
+}
+
+/// Active upscaler (`OWN`, `DLSS`, `FSR`, `DITTO`), active render scale, and the
+/// last dispatched `[render_w, render_h]` and `[upscale_w, upscale_h]` for F9.
+pub(crate) fn overlay_info() -> (u32, f32, [u32; 2], [u32; 2]) {
+    let entry = match TAKEN.load(Relaxed) {
+        NOT_TAKEN => asked_for(),
+        taken => taken,
+    };
+    let upscaler = upscaler_of(entry);
+    let scale = f32::from_bits(entry as u32);
+    let render = [SIZES[0].load(Relaxed), SIZES[1].load(Relaxed)];
+    let upscale = [SIZES[2].load(Relaxed), SIZES[3].load(Relaxed)];
+    (upscaler, scale, render, upscale)
 }
 
 /// The title's frame reset is about to set its output and render size, the

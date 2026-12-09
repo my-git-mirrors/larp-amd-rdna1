@@ -67,6 +67,9 @@ pub(crate) use plan::note;
 /// [`TABLE`] and every check passes; non-listed programs return `None` before
 /// entering [`plan`].
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+    if !super::host_raytracing_supported() {
+        return None;
+    }
     if !listed(super::by_hash::hash(c)) {
         return None;
     }

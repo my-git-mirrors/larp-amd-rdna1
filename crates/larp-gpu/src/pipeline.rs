@@ -64,6 +64,16 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program lowered as compute + passthrough VS (hosts without mesh shaders).
+    mesh_fallback: OnceLock<Option<TranslatedMeshFallback>>,
+    /// Hook role for the no-RT screen-space indirect-lighting stand-in (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
+}
+
+/// Mesh-as-compute fallback translation of a mesh shader.
+pub(crate) struct TranslatedMeshFallback {
+    pub(crate) compute: Translated,
+    pub(crate) fallback: larp_shader::emit::MeshFallback,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +122,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh_fallback: OnceLock::new(),
+                ambient: crate::ambient::role(bytes),
             })
         })
         .clone()
@@ -315,6 +327,34 @@ impl Shader {
             },
         )
     }
+
+    /// Mesh-as-compute + passthrough VS fallback for GPUs without hardware mesh shaders.
+    pub(crate) fn mesh_fallback(&self) -> Option<&TranslatedMeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return None;
+                }
+                let zone = larp_tracy::zone!("shader translation (mesh fallback)", "{}", self.hash);
+                crate::descriptor::host::probe_view_limit();
+                let c = larp_shader::Container::parse(&self.container).ok()?;
+                let programs = match c.part(larp_shader::FourCC::DXIL) {
+                    Some(part) => larp_shader::native_programs(part.data).ok()?,
+                    None => Vec::new(),
+                };
+                let fb = match crate::shader_cache::host_mesh_fallback(&self.container) {
+                    Ok(fb) => fb,
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, error = %e, "mesh fallback: does not translate");
+                        return None;
+                    }
+                };
+                drop(zone);
+                let compute = native_half(fb.compute.clone(), programs);
+                Some(TranslatedMeshFallback { compute, fallback: fb })
+            })
+            .as_ref()
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -366,7 +406,12 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let first_dxil = if first.stage == "mesh" && !crate::host::host().is_some_and(|h| h.mesh_shaders()) {
+        &first.mesh_fallback()?.fallback.vertex.dxil
+    } else {
+        &first.translated()?.host.dxil
+    };
+    let host = match larp_shader::emit::quad_mask_ps(first_dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -390,6 +435,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        mesh_fallback: OnceLock::new(),
+        ambient: None,
     }))
 }
 

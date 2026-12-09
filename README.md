@@ -1,82 +1,86 @@
-# larp-xmem
+# larp-amd-rdna1 (`rt-off-xmem` branch)
 
-Linux + AMD RDNA 2–4 performance fork of `larpcity/larp`, combining upstream `v1.2.5` (`origin/main`) engine/stability updates with `release/linux-v1.2.3` Linux/RADV support, targeted CPU/GPU ports, and a standalone GUI launcher + AppImage — running cleanly on **stock RADV + stock Proton** with no custom Mesa/Wine patches required.
+**larp-amd-rdna1** adds native **AMD RDNA 1 (Radeon RX 5000 series — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT)** compatibility to larp (the Xbox Series compatibility layer), while keeping full support for RDNA 2 / 3 / 4, NVIDIA, and Intel GPUs.
+
+The **`rt-off-xmem`** branch merges **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) (`1.6.1`, based on `larpcity/larp v1.3.0`)** with the full 4-pillar **RDNA 1 no-RT (`rt-off`)** compatibility layer — combining `larp-xmem`'s major CPU/GPU/VRAM optimizations and Linux tooling with out-of-the-box RDNA 1 support.
+
+**This repository contains no game files, code or assets.** You supply your own. `larp-amd-rdna1` is not affiliated with or endorsed by any game developer or publisher.
 
 ---
 
-## Quick Start (Linux)
+## Branches
 
-### Option A: AppImage (No repo clone needed)
-1. Download `LarpXmem-x86_64.AppImage` from [Releases](https://github.com/DekompileDisDih/larp-xmem/releases).
-2. `chmod +x LarpXmem-x86_64.AppImage && ./LarpXmem-x86_64.AppImage`
-   The AppImage includes `umu-run` and `cabextract`; a separate installation of those tools is not required. Proton and the Steam Linux Runtime are still needed; umu can download its runtime on first use.
-   The launcher is packaged against glibc 2.35 and uses the host's CA certificates for HTTPS. Explicit `SSL_CERT_FILE` or `SSL_CERT_DIR` settings are respected.
-3. Pick your game executable & Proton build in **System**, then click **PLAY**
+- **`rt-off`**: Fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (`amd-4.6.1`) + 4-pillar RDNA 1 no-RT compatibility. See `CHANGES.md` on that branch.
+- **`rt-off-xmem`** *(this branch)*: Merges [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) (`1.6.1` / `larpcity/larp v1.3.0`) + 4-pillar RDNA 1 no-RT compatibility. See [CHANGES.md](CHANGES.md) for the complete diff against upstream and `rt-off`.
 
-### Option B: Build from Source
-```bash
-# Arch / CachyOS
-sudo pacman -S clang lld llvm directx-shader-compiler cabextract
-cargo install --locked cargo-xwin   # or from AUR: paru -S cargo-xwin-bin
+---
 
-./linux/build.sh
-./linux/setup.sh          # initializes Windows 11 prefix + fetches native d3dcompiler_47.dll & FSR DLLs
-./linux/run.sh            # or launch the GUI: python3 linux/launcher/larp_launcher.py
+## What `rt-off-xmem` combines
+
+### RDNA 1 Compatibility Layer (4 Pillars — automatic on GPUs lacking hardware support)
+1. **Mesh-as-Compute + 3-Phase Batching:** Lowers mesh shaders to compute shaders + passthrough vertex shaders with 128-bit aligned VMEM loads/stores, a shared 160 MiB scratch ring buffer, and 3-phase batched deferred draw execution integrated with `larp-xmem`'s pipeline state deduplication.
+2. **`SV_Barycentrics` & Weighted Interpolation Fallback:** Probes `OPTIONS3::BarycentricsSupported`, enables `bary_approx` automatically on non-barycentric GPUs (`LARP_BARY_APPROX=0` overrides), matches `LARP_BARY` register rows across VS/GS/PS (including `SV_IsFrontFace`), and continues cleanly instead of refusing startup on RDNA 1.
+3. **No-RT Lighting, Reflections & Indoor Haze (`rt-off` / Mode A):**
+   - Compiles and embeds **both 1M and 2M descriptor-heap** `-DLARP_NO_RT=1` miss-only variants of the 5 `CS_TraceShadowRays_*` replacement shaders so direct indoor ceiling lights and local-light shadow masks work on `larp-xmem`'s 2M AMD heap as well as 1M heaps, without requiring `LARP_ALLOW_NO_RT=1`.
+   - 9 screen-space ambient GI, reflection-miss, sky-probe, and volumetric haze stand-in hooks (`ambient.rs`) with LDS-tiled Wave64 gather, bright-weighted room irradiance, and asymmetric slow-decay room memory so turning away from lights stays naturally lit.
+   - Zero-stall `empty_ready()` path for unbuilt RT BVH walkers.
+4. **FSR 3.1.6 AA, 8 GB VRAM Protection & F9 Overlay:**
+   - Fixes typeless depth/stencil usage flags passed to FidelityFX/FSR 3.1.6 and adds the `ultra quality` (`0.77`) preset.
+   - Auto-caps kept texture mip levels at `512 MiB` on `<= 8 GiB` VRAM GPUs (`LARP_KEPT_MIPS_MB=off` disables) to prevent PCIe shared-RAM spill on 8 GB RX 5700 / 5700 XT cards.
+   - Adds `Res` (`render -> output`) and `Upscale` (`FSR 3.1.6 <mode>`) rows to the `F9` performance overlay.
+
+### `larp-xmem 1.6.1` Performance & Engine Additions (over `rt-off`)
+- **`larpcity/larp v1.3.0` + Linux/RADV base** (`mimalloc` global allocator, CFG simplification & float-phi shader optimizer passes, `WaitOnAddress` fence spin replacement, `heap_buffers` published-span cache, D3D12MA TLSF fast-reject, async allocator leak fix).
+- **Surgical native Rust recompilation (`crates/larp-recomp`, ON by default):** Native Rust replacements for 52 hot pure-CPU title functions (`LARP_RECOMP=0` to disable).
+- **ReBAR `GPU_UPLOAD` direct-write graphics heap (`LARP_REBAR_FED_HEAP=1`), off-thread `mips_send` & `tex_send` recording, coalesced `ExecuteCommandLists`, AVX2 + BMI2 BCPack/BC7 decoder, and DirectStorage contiguous read merging.**
+- **RADV hardware SDMA transfer queue (`LARP_RADV_TRANSFER_QUEUE=1`) & true `COMPUTE` async compute (`LARP_ASYNC_COMPUTE=1`).**
+- **Engine & QoL features:** Dynamic weather fix, FOV sliders (1st/3rd person, on foot & in vehicle), Post-FX toggles (vignette, motion blur, film grain, lens flares, HDR), F12 PNG screenshots, AMD `FfxFrameInterpolationSwapChain`, XeFG 2x–4x + XeLL, and standalone Linux GUI launcher (`linux/`).
+
+---
+
+## Quick Start
+
+1. **Unpack** a larp release package (or use `./linux/setup.sh`) and place `larp.exe` and `shader-replace/` in `bin/`.
+2. **Recommended console for 8 GB RX 5700 / 5700 XT:** **Xbox Series S**, with `resolution = 1920x1080` + `upscaler_mode = native` or `resolution = 2560x1440` + `upscaler_mode = quality`.
+3. Recommended Linux/RADV environment variables:
+   - `LARP_RADV_TRANSFER_QUEUE=1` (hardware SDMA copy queue on RADV)
+   - `WINEDEBUG=-all` `VKD3D_DEBUG=none` `DXVK_LOG_LEVEL=none`
+   - Do **not** set `RADV_PERFTEST=nosam` (ReBAR/SAM helps `larp-xmem` uploads).
+4. In-game shortcuts: **`F9`** performance/VRAM/resolution/upscaler overlay, **`F10`** graphics/FOV/Post-FX settings, **`F12`** PNG screenshot.
+
+---
+
+## Tested on
+
+| Component | Details |
+|---|---|
+| **CPU** | AMD Ryzen 9 5900X (12-Core) |
+| **GPU** | AMD Radeon RX 5700 XT (RDNA 1 / Navi 10, 8 GB VRAM) |
+| **RAM** | 32 GB |
+| **OS** | CachyOS Linux (`7.3.8-1-cachyos`) |
+| **Driver / Runtime** | Mesa `26.3.1` (`RADV NAVI10`), Wine / Proton + VKD3D-Proton |
+| **Tested presets** | Xbox Series S mode — `1920x1080` (FSR 3.1.6 Native) & `2560x1440` (FSR 3.1.6 Quality) |
+
+---
+
+## Building from source
+
+Requires Rust (`rust-toolchain.toml`), Clang/MSVC Windows x64 toolchain (or `cargo-xwin` on Linux via `./linux/build.sh`), and `dxc` (DirectX Shader Compiler) on `PATH` (or via `DXC`).
+
+```powershell
+cargo build --release -p larp
 ```
-- Press **`F9`** in-game for the performance overlay, **`F10`** for settings.
+
+Copy `target\release\larp.exe` (or `target\x86_64-pc-windows-msvc\release\larp.exe` when cross-compiling from Linux) into `bin\larp.exe`, and copy `target\shader-replace\*` into `bin\shader-replace\`.
 
 ---
 
-## Performance vs. Original `larp` (`v1.2.3-linux`)
+## Credits and license
 
-Measured on **AMD RX 9060 XT (16 GB, RDNA 4)** at **3440×1440 Ultrawide**, RT ON (`play.log` real rendered frames before 2× FG; FSR 4 Quality / Balanced):
+- **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** — the `1.6.1` Linux/RADV performance fork that this branch builds on.
+- **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — the AMD fork behind the `rt-off` branch and AMD-specific fixes.
+- **[larpcity/larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, and their contributors.
+- **[VIctory](https://github.com/Marvisak/VIctory)** / **VIctory-RDNA1-Hybrid** / **VIctory-xmem** — original base and no-RT stand-in concepts.
+- **Slaktarn700** (launcher concept/fixes), **Darner** (DualSense, prompts, mouse camera), and **MrEikka/jaxe** (RX 6000 fixes).
 
-| Metric | Stock `larp v1.2.3-linux` | `larp-xmem` | Delta |
-|---|---|---|---|
-| **Real rendered FPS** | `14.7 – 19.4 fps` | **`28.8 – 37.5 fps`** (heavy 7.7k draws: `28.8`) | **~1.7×–2× real FPS** |
-| **Displayed FPS (2× FSR FG)** | `~30 – 38 fps` | **`~58 – 75 fps`** | Smooth ultrawide |
-| **GPU utilization** | `~75%` | **`95 – 99%`** (`98–99%` @ 7k–7.7k draws) | Zero CPU starvation |
-| **`preparing` CPU time** | `20.6 – 30.7 ms/frame` | **`2.3 – 2.6 ms/frame`** | **~10×–12× faster** |
-| **1% Lows (`p99` frame time)** | `71.3 – 107.2 ms` | **`31.6 – 44.2 ms`** | **~2.5× smoother** |
-| **Frame-to-frame p95 delta** | `23.7 – 53.0 ms` | **`3.4 – 7.0 ms`** (median `1.0–1.4 ms`) | **7×–10× less stutter** |
-| **Process RAM** | `10.2 GB` | **`6.6 – 7.0 GB`** | **-3.2 to -3.6 GB RAM** |
-| **VRAM** | `12.4 GB` | **`8.9 – 10.0 GB`** | **-2.4 to -3.5 GB VRAM** |
-
----
-
-## Why It's Better
-
-- **Upstream `v1.2.5` + Linux merge base:** Combines `release/linux-v1.2.3` with upstream `v1.2.5` (`mimalloc`, macro-tile coalesced detiling, present fast-path, warm pipeline manifest + cached root signatures, parallel DXC shader builds, AMD Wave64 lane-mask fix, spatial/XMA/Opus audio fixes, queue fence/sparse-unmap/barrier/readback stability fixes, and `LARP_FSR_FG_VERSION` + FG pacing telemetry) plus 5 allocation-reuse commits (`descriptor/stage`, `finals`, `draw`/`primitive`, `frame`, `mips`).
-- **Background mip texture pre-creation & non-blocking `mips` trim:** Pre-creates streamed D3D12 placed textures on background detile worker threads (instead of stalling the GPU submit thread on `CreatePlacedResource`), adds lock-free `mips::take` and O(1) `FastMap`/`FastSet` lookups in `tex_send`, cutting `mips` submit time 10×–15× (`0.16–0.39 ms`) and locking GPU utilization at `95–99%`.
-- **ReBAR `GPU_UPLOAD` direct-write graphics heap (ON by default):** Writes announced graphics-heap updates directly into persistently mapped ReBAR VRAM (`LARP_REBAR_FED_HEAP=0` to disable; auto-falls back on non-ReBAR GPUs), slashing `small_send` 5×–10× and saving >1 GB VRAM + RAM.
-- **Coalesced `ExecuteCommandLists` submissions:** Prepends `mips_send`, `texture_drain`, and readback pre-lists into the submission's single `GRAPHICS` `ExecuteCommandLists` batch, cutting `tex_send` ~45–50%.
-- **Surgical native Rust recompilation (ON by default):** Replaces 52 hot pure-CPU title functions (`sync`, `lookup`, `alloc`, `lod`, `spatial`, `core_rt`, `jobs`, `stream_gc`) with native Rust (`LARP_RECOMP=0` to disable) while leaving GPU-touching paths on `larp`'s clean hooks.
-- **AVX2 + BMI2 BCPack/BC7 decoder (`larp-formats`):** Replaces scalar BCPack with a 16-lane AVX2 rANS + BMI2 fast BC7 decoder (2.5×–3.8× texture decompression throughput, bit-exact with scalar fallback).
-- **DirectStorage contiguous read merging:** Coalesces adjacent disk reads (≤4 MiB / ≤64 KiB gap), cutting Wine disk read syscalls ~2× during city streaming.
-- **RADV GPU & async compute (ON by default):** Flat `global_store`/`global_atomic` UAV barrier fence fix, redundant UAV/global barrier deduplication, RADV hardware SDMA transfer queue (`LARP_RADV_TRANSFER_QUEUE=1`), true `D3D12_COMMAND_LIST_TYPE_COMPUTE` async compute (`LARP_ASYNC_COMPUTE=0` to disable), and opt-in deferred pixel discards (`LARP_DEFER_DISCARDS=1`, off by default for RDNA 2 testing).
-- **Automatic physical-core thread spread (ON by default):** Automatically spreads title worker threads across distinct physical cores on symmetric/single-CCD SMT CPUs (`LARP_CORES=free` to disable) while keeping fast-core binding on hybrid/multi-CCD CPUs.
-- **Zero-hassle Linux launcher & AppImage:** Auto-detects Steam/Flatpak/Snap Proton builds and native display resolution, sets up a Windows 11 prefix + native Windows SDK `d3dcompiler_47.dll` (no `winetricks`) + FSR 4 DLLs automatically, includes **FSR FG Version (`LARP_FSR_FG_VERSION`)**, **Button Prompts (`LARP_PROMPTS`)**, Texture Detail, and Stream Budget controls, and supports SHA-256-verified in-app updates.
-
----
-
-## Recommended Settings
-
-| Variable | Recommended | Why |
-|---|---|---|
-| `LARP_RADV_TRANSFER_QUEUE` | `1` | Unlocks RADV's hardware SDMA copy queue for host→GPU uploads (~2× lower frame time on AMD). |
-| `LARP_UPSCALER` / `LARP_UPSCALER_SCALE` | `fsr` / `quality` (or `balanced`) | Native FSR upscaling (`balanced` adds +20% GPU headroom at ultrawide). |
-| `LARP_FRAME_GENERATION` / `LARP_FRAME_GENERATOR` | `2x` / `fsr` | Smooth 50–60+ displayed FPS at 3440×1440 (set `off` when benchmarking real FPS). |
-| `LARP_FRAME_RATE` | `30` (optional) | Locks just below average real FPS for a dead-flat frame-time graph. |
-| `LARP_TEXTURE_DETAIL` / `--stream-budget` | `full` / `auto` | Lower to `1 level down` or `6144` MB on tighter VRAM cards. |
-| `WINEDEBUG`, `VKD3D_DEBUG`, `DXVK_LOG_LEVEL` | `-all` / `none` | Eliminates Wine/vkd3d/DXVK logging overhead. |
-| `GLIBC_TUNABLES` | `glibc.pthread.rseq=0` | Avoids glibc rseq overhead under Wine. |
-| `RADV_PERFTEST=nosam` | **Do NOT set** | Disables ReBAR/SAM and hurts upload performance on split-memory `larp`. |
-
-
----
-## Credits
-
-- Mythical larp for rdna2/3 and Nvidia fixes
-- larp-amd for amd specific fixes
-- VIctory-xmem for fixes regarding shaders
-- Slaktarn700 for launcher idea and few fixes
+Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).

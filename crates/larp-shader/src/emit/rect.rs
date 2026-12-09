@@ -29,6 +29,7 @@
 
 use super::bitcode::{Attr, Bin, Term, V, pred};
 use super::container::SigElement;
+use super::lower::SYNTH_BARY_NAME;
 use super::shader::{Geometry, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
@@ -118,6 +119,50 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         }
         None => None,
     };
+    let mut bary_ids = Vec::new();
+    let mut bary_elements: Vec<(u32, u32)> = ps_inputs
+        .iter()
+        .filter(|e| e.kind == 0 && e.name == SYNTH_BARY_NAME)
+        .filter_map(|e| e.row.map(|r| (e.index, r)))
+        .collect();
+    bary_elements.sort_unstable();
+    bary_elements.dedup();
+    if !bary_elements.is_empty() {
+        let mut next_row = outputs
+            .iter()
+            .filter_map(|o| o.row.map(|r| r + 1))
+            .max()
+            .unwrap_or(0);
+        for (bidx, ps_row) in bary_elements {
+            let row = if !outputs.iter().any(|o| o.row == Some(ps_row)) && ps_row < 32 {
+                ps_row
+            } else {
+                let r = next_row;
+                next_row += 1;
+                r
+            };
+            if row >= 32 {
+                return Err(unsupported(
+                    "a rectangle list with no free register for synthesized barycentrics",
+                ));
+            }
+            next_row = next_row.max(row + 1);
+            let id = outputs.len();
+            outputs.push(SigElement {
+                name: SYNTH_BARY_NAME.into(),
+                index: bidx,
+                kind: 0,
+                comp: 9,
+                interp: 2,
+                row: Some(row),
+                col: 0,
+                cols: 2,
+                usage: 0b11,
+                half: false,
+            });
+            bary_ids.push(id);
+        }
+    }
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
     if scalars * VERTICES > MAX_SCALARS {
         return Err(unsupported(
@@ -209,6 +254,9 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         let n = s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]);
         number = Some((id, n));
     }
+    let zero_f = s.m.f32(0f32.to_bits());
+    let one_f = s.m.f32(1f32.to_bits());
+    let bary_vals = [(zero_f, zero_f), (one_f, zero_f), (zero_f, one_f)];
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
         for (id, columns) in emitted.iter().enumerate() {
@@ -230,6 +278,15 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         if let Some((id, n)) = number {
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), n];
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
+        }
+        if !bary_ids.is_empty() {
+            let (bi, bj) = bary_vals[vertex % 3];
+            for &id in &bary_ids {
+                let a0 = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(0), bi];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &a0);
+                let a1 = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(1), bj];
+                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &a1);
+            }
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
         // The strip ends after the first triangle.

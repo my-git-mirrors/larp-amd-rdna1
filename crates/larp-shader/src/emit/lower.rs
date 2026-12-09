@@ -41,6 +41,9 @@ type Why = &'static str;
 enum Eval {
     /// Loaded with this DXIL interpolation mode (1: constant, P0).
     Mode(u8),
+    /// Constant zero float (fallback for P10/P20 or second half of weighted
+    /// interpolation on hosts without hardware barycentrics).
+    Zero,
     /// From the vertex values of a constant element: P0 when `p0`, plus
     /// i (P1 - P0), plus j (P2 - P0), weights as floats.
     Weights {
@@ -127,6 +130,14 @@ const fn barrier_mode(writes_uavs: bool) -> u32 {
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_mode(parts, false)
+}
+
+pub(crate) fn lower_mesh_as_compute(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_mode(parts, true)
+}
+
+fn lower_mode(parts: &Parts, mesh_as_compute: bool) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -134,7 +145,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise).run() {
+        match Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, mesh_as_compute).run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
@@ -160,6 +171,15 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         }
     }
 }
+
+/// Output buffers (`u0`-`u2` in `MESH_OUT_SPACE`) of a mesh program run as compute.
+const MESH_VERTICES: u8 = 0;
+const MESH_INDICES: u8 = 1;
+const MESH_PRIMITIVES: u8 = 2;
+
+/// Semantic name for synthesized `(i, j)` triangle barycentrics when the host
+/// lacks hardware `SV_Barycentrics` (e.g. RDNA1 under Linux RADV).
+pub const SYNTH_BARY_NAME: &str = "LARP_BARY";
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
@@ -2290,6 +2310,47 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static HOST_RAYTRACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Tells the translator whether the host GPU supports pixel-shader
+/// `SV_Barycentrics` / `attributeAtVertex` (`D3D12_OPTIONS3::BarycentricsSupported`).
+pub fn set_host_barycentrics_supported(supported: bool) {
+    HOST_BARYCENTRICS.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU supports hardware `SV_Barycentrics` / `attributeAtVertex`.
+pub fn host_barycentrics_supported() -> bool {
+    HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Fast barycentric approximation when the host lacks hardware `SV_Barycentrics`:
+/// defaults to `true` (substitutes `(1/3, 1/3)` instead of synthesizing `LARP_BARY`
+/// via geometry shaders / expanded unindexed mesh draws, which is much faster on
+/// RDNA1 because ~2,500 console pixel shaders only touch entry `v0`/`v1` via
+/// dead-path scratch register merges). Set `LARP_BARY_APPROX=0` to force exact
+/// per-triangle `LARP_BARY` synthesis.
+pub fn bary_approx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("LARP_BARY_APPROX") {
+        Ok(v) => {
+            let v = v.trim();
+            !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    })
+}
+
+/// Tells the translator whether the host GPU supports DXR Tier 1.1 inline ray
+/// tracing (`D3D12_OPTIONS5::RaytracingTier >= 1.1`).
+pub fn set_host_raytracing_supported(supported: bool) {
+    HOST_RAYTRACING.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU supports DXR Tier 1.1 inline ray tracing.
+pub fn host_raytracing_supported() -> bool {
+    HOST_RAYTRACING.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 #[cfg(test)]
 thread_local! {
@@ -2804,9 +2865,11 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        mesh_as_compute: bool,
     ) -> Self {
         let p = x.p;
         let mut s = Shader::new(x.native.stage == HwStage::Ps);
+        s.mesh_as_compute = mesh_as_compute;
         s.inputs = x.inputs.clone();
         s.outputs = x.outputs.clone();
         let quad_mask = s.pixel && QUAD_MASK.get();
@@ -4286,6 +4349,48 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics_supported() {
+            if bary_approx() {
+                let c = self.s.m.f32((1.0f32 / 3.0f32).to_bits());
+                return Val::I32(self.as_int(c));
+            }
+            // Synthesize exact (i, j) barycentrics via a regular interpolated
+            // `LARP_BARY` input attribute fed by `mesh_vs` or `bary_list_gs`.
+            let synth = |e: &SigElement| e.kind == 0 && e.name == SYNTH_BARY_NAME;
+            let id = match self.s.inputs.iter().position(|e| synth(e) && e.interp == mode) {
+                Some(id) => id,
+                None => {
+                    let bidx = self.s.inputs.iter().filter(|e| synth(e)).count() as u32;
+                    if bidx >= 2 {
+                        return Val::Missing("barycentrics of a third interpolation mode");
+                    }
+                    let next_row = self
+                        .s
+                        .inputs
+                        .iter()
+                        .filter_map(|e| e.row.map(|r| r + 1))
+                        .max()
+                        .unwrap_or(0);
+                    if next_row >= 32 {
+                        return Val::Missing("no free row for synthesized barycentrics");
+                    }
+                    self.s.inputs.push(SigElement {
+                        name: SYNTH_BARY_NAME.into(),
+                        index: bidx,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: Some(next_row),
+                        col: 0,
+                        cols: 2,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            return self.load_any_input(id, index);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -6643,17 +6748,19 @@ impl<'a> Lower<'a> {
         // never reached: they come down to the lane count when the outputs
         // do not fit.
         use super::container::{MESH_OUTPUT_LIMIT, mesh_output_bytes};
-        let (outputs, prims) = (&self.s.outputs, &self.s.prims);
-        let fits = |m: super::shader::Mesh| {
-            mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
-        };
-        if !fits(mesh) {
-            mesh.max_vertices = mesh.max_vertices.min(threads);
-            mesh.max_primitives = mesh.max_primitives.min(threads);
-            // shortcut: outputs past the cap even at the lane count are
-            // still emitted with the lower maxima (drivers take them);
-            // refuse them here if one hangs.
-            self.s.mesh = Some(mesh);
+        if !self.s.mesh_as_compute {
+            let (outputs, prims) = (&self.s.outputs, &self.s.prims);
+            let fits = |m: super::shader::Mesh| {
+                mesh_output_bytes(outputs, prims, m.max_vertices, m.max_primitives) <= MESH_OUTPUT_LIMIT
+            };
+            if !fits(mesh) {
+                mesh.max_vertices = mesh.max_vertices.min(threads);
+                mesh.max_primitives = mesh.max_primitives.min(threads);
+                // shortcut: outputs past the cap even at the lane count are
+                // still emitted with the lower maxima (drivers take them);
+                // refuse them here if one hangs.
+                self.s.mesh = Some(mesh);
+            }
         }
         let e = self.s.entry;
         let void = self.s.t.void;
@@ -6661,8 +6768,10 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if !self.s.mesh_as_compute {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -6681,19 +6790,67 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            if self.s.mesh_as_compute {
+                self.mesh_out_store(MESH_INDICES, index, &[z, z, z]);
+            } else {
+                self.s.op(
+                    self.cur,
+                    "emitIndices",
+                    Attr::NoUnwind,
+                    void,
+                    169,
+                    &[index, z, z, z],
+                );
+            }
             self.end_guarded(at, &[]);
         }
         Ok(())
     }
 
+    /// Mesh run as compute: stores `vals` into output buffer `out` at slot `slot` and dword `dword`.
+    fn mesh_out_store_at(&mut self, out: u8, slot: V, dword: u32, vals: &[V]) {
+        let mesh = self.s.mesh.expect("mesh");
+        let (per_group, record) = match out {
+            MESH_VERTICES => (mesh.max_vertices, 4 * self.s.outputs.len() as u32),
+            MESH_INDICES => (mesh.max_primitives, 3),
+            _ => (mesh.max_primitives, 4 * self.s.prims.len() as u32),
+        };
+        let c = self.cur;
+        let g = self.mesh_group_id();
+        let n = self.s.m.i32(per_group);
+        let first = self.s.m.bin(c, Bin::Mul, g, n);
+        let index = self.s.m.bin(c, Bin::Add, first, slot);
+        let rec = self.s.m.i32(record * 4);
+        let base = self.s.m.bin(c, Bin::Mul, index, rec);
+        let within = self.s.m.i32(dword * 4);
+        let off = self.s.m.bin(c, Bin::Add, base, within);
+        let h = self.s.mesh_out_handle(out);
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = vec![h, off, iu];
+        args.extend(vals);
+        args.resize(3 + 4, iu);
+        args.push(self.s.m.i8((1u8 << vals.len()) - 1));
+        let align = if out != MESH_INDICES && dword.is_multiple_of(4) && vals.len() == 4 {
+            16
+        } else {
+            4
+        };
+        args.push(self.s.m.i32(align));
+        let void = self.s.t.void;
+        self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    fn mesh_out_store(&mut self, out: u8, slot: V, vals: &[V]) {
+        self.mesh_out_store_at(out, slot, 0, vals);
+    }
+
+    /// Mesh run as compute: the group's number (its id in x).
+    fn mesh_group_id(&mut self) -> V {
+        let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        g
+    }
     /// Mesh: the thread's index in the group, which is its vertex and
     /// primitive index.
     fn mesh_thread(&mut self) -> V {
@@ -12964,7 +13121,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) {
+                let eval = if self.per_vertex(attribute.row) && host_barycentrics_supported() {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -12995,27 +13152,42 @@ impl<'a> Lower<'a> {
             // and P2 - P0, which is what the hardware holds for an
             // attribute the program also interpolates.
             Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
-                let one = Some(self.s.m.f32(1f32.to_bits()));
-                let (i, j) = if vertex == 0 {
-                    (one, None)
+                if !host_barycentrics_supported() {
+                    (attribute, Eval::Zero)
                 } else {
-                    (None, one)
-                };
-                (attribute, Eval::Weights { p0: false, i, j })
+                    let one = Some(self.s.m.f32(1f32.to_bits()));
+                    let (i, j) = if vertex == 0 {
+                        (one, None)
+                    } else {
+                        (None, one)
+                    };
+                    (attribute, Eval::Weights { p0: false, i, j })
+                }
             }
             Interp::Vertex { .. } => return Err("a non-provoking vertex value"),
             // A half of an interpolation with computed i or j: P0 + i P10,
             // or the old dst (f16: the third operand) + j P20.
             Interp::Weighted { attribute } if name.starts_with("v_interp_p1") => {
-                let i = Some(float(self, src)?);
-                (
-                    attribute,
-                    Eval::Weights {
-                        p0: true,
-                        i,
-                        j: None,
-                    },
-                )
+                if !host_barycentrics_supported() {
+                    let mode = self
+                        .find_input(attribute.row, attribute.channel)
+                        .and_then(|(id, _)| {
+                            let e = &self.s.inputs[id];
+                            (e.usage != 0 && e.interp != 0).then_some(e.interp)
+                        })
+                        .unwrap_or(2);
+                    (attribute, Eval::Mode(mode))
+                } else {
+                    let i = Some(float(self, src)?);
+                    (
+                        attribute,
+                        Eval::Weights {
+                            p0: true,
+                            i,
+                            j: None,
+                        },
+                    )
+                }
             }
             Interp::Weighted { attribute } => {
                 let old = match &inst.fields {
@@ -13023,15 +13195,19 @@ impl<'a> Lower<'a> {
                     _ => Some(dst),
                 };
                 add = Some(float(self, old)?);
-                let j = Some(float(self, src)?);
-                (
-                    attribute,
-                    Eval::Weights {
-                        p0: false,
-                        i: None,
-                        j,
-                    },
-                )
+                if !host_barycentrics_supported() {
+                    (attribute, Eval::Zero)
+                } else {
+                    let j = Some(float(self, src)?);
+                    (
+                        attribute,
+                        Eval::Weights {
+                            p0: false,
+                            i: None,
+                            j,
+                        },
+                    )
+                }
             }
         };
         let packing = match &self.x.native.io {
@@ -13139,6 +13315,9 @@ impl<'a> Lower<'a> {
     /// interpolation with computed barycentrics, or P10 or P20): then its
     /// element is declared constant and read with `attributeAtVertex`.
     fn per_vertex(&self, row: u8) -> bool {
+        if !host_barycentrics_supported() {
+            return false;
+        }
         self.x.io.interps.iter().any(|(_, i)| match *i {
             Interp::Weighted { attribute } => attribute.row == row,
             Interp::Vertex { attribute, vertex } => {
@@ -13161,12 +13340,16 @@ impl<'a> Lower<'a> {
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
     fn eval_channel(&mut self, row: u8, ch: u8, eval: Eval) -> Result<V, Why> {
+        if matches!(eval, Eval::Zero) {
+            return Ok(self.s.m.i32(0));
+        }
         let (id, col) = self
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
         let mode = match eval {
             Eval::Mode(mode) => mode,
             Eval::Weights { .. } => 1,
+            Eval::Zero => unreachable!(),
         };
         let e = &mut self.s.inputs[id];
         if e.interp != mode && e.usage != 0 {
@@ -14960,52 +15143,93 @@ impl<'a> Lower<'a> {
             (true, false) => ("storeVertexOutput", 171),
             (true, true) => ("storePrimitiveOutput", 172),
         };
-        for (id, col, value, half) in stores {
-            let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
-                let c = self.cur;
-                if high {
-                    let k16 = self.s.m.i32(16);
-                    x = self.s.m.bin(c, Bin::LShr, x, k16);
+        if self.s.mesh_as_compute {
+            let out = if primitive { MESH_PRIMITIVES } else { MESH_VERTICES };
+            let slot = self.mesh_thread();
+            let mut batch: Option<(usize, u8, Vec<V>)> = None;
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
-            }
-            let el = &mut elements(self, primitive)[id];
-            el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
-                9 => {
-                    let f = match self.floats.get(&value) {
-                        Some(&f) => f,
-                        None => self.as_float(x),
-                    };
-                    (".f32", f)
+                elements(self, primitive)[id].usage |= 1 << col;
+                match &mut batch {
+                    Some((bid, start_col, vals))
+                        if *bid == id
+                            && u32::from(*start_col) + vals.len() as u32 == u32::from(col)
+                            && vals.len() < 4 =>
+                    {
+                        vals.push(x);
+                    }
+                    _ => {
+                        if let Some((bid, start_col, vals)) = batch.take() {
+                            self.mesh_out_store_at(out, slot, bid as u32 * 4 + u32::from(start_col), &vals);
+                        }
+                        batch = Some((id, col, vec![x]));
+                    }
                 }
-                _ => (".i32", x),
-            };
-            let mut args = vec![
-                self.s.m.i32(id as u32),
-                self.s.m.i32(0),
-                self.s.m.i8(col),
-                x,
-            ];
-            if mesh {
-                args.push(self.mesh_thread());
             }
-            let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                &format!("{name}{suffix}"),
-                Attr::NoUnwind,
-                void,
-                opcode,
-                &args,
-            );
+            if let Some((bid, start_col, vals)) = batch {
+                self.mesh_out_store_at(out, slot, bid as u32 * 4 + u32::from(start_col), &vals);
+            }
+        } else {
+            for (id, col, value, half) in stores {
+                let mut x = self.i32_of(value)?;
+                if let Some(high) = half {
+                    // An f16 half, declared a 32-bit float on the host.
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                let comp = el.comp;
+                let (suffix, x) = match comp {
+                    9 if half.is_some() => (".f32", self.as_float(x)),
+                    9 => {
+                        let f = match self.floats.get(&value) {
+                            Some(&f) => f,
+                            None => self.as_float(x),
+                        };
+                        (".f32", f)
+                    }
+                    _ => (".i32", x),
+                };
+                let mut args = vec![
+                    self.s.m.i32(id as u32),
+                    self.s.m.i32(0),
+                    self.s.m.i8(col),
+                    x,
+                ];
+                if mesh {
+                    args.push(self.mesh_thread());
+                }
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    &format!("{name}{suffix}"),
+                    Attr::NoUnwind,
+                    void,
+                    opcode,
+                    &args,
+                );
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())
@@ -15040,7 +15264,7 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let (culled, indices) =
+        let (culled, mut indices) =
             if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= corner_mask + 1) {
                 let hi_bits = corner_mask & !(n - 1);
                 let bad_mask =
@@ -15082,13 +15306,27 @@ impl<'a> Lower<'a> {
                 }
                 (culled, indices)
             };
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
+        if self.s.mesh_as_compute {
+            let g = self.mesh_group_id();
+            let n = self.s.m.i32(self.s.mesh.expect("mesh").max_vertices);
+            let first = self.s.m.bin(c, Bin::Mul, g, n);
+            for slot in &mut indices {
+                *slot = self.s.m.bin(c, Bin::Add, *slot, first);
+            }
         }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        let mut culled_indices = [z; 3];
+        for (dst, i) in culled_indices.iter_mut().zip(indices) {
+            *dst = self.s.m.select(c, culled, z, i);
+        }
+        if self.s.mesh_as_compute {
+            self.mesh_out_store(MESH_INDICES, flat, &culled_indices);
+        } else {
+            let mut args = vec![flat];
+            args.extend(culled_indices);
+            let void = self.s.t.void;
+            self.s
+                .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        }
         self.end_guarded(at, &[]);
         Ok(())
     }
@@ -16304,7 +16542,7 @@ mod int_image_load_tests {
     /// Calls `record` with the enclosing block's id, the code and the operands of
     /// every record of a DXIL bitcode stream produced by `emit::bitcode::Module`
     /// (unabbreviated LLVM 3.7 records).
-    fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
+    pub(super) fn dxil_records(dxil: &[u8], mut record: impl FnMut(Option<u64>, u64, &[u64])) {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)
@@ -17022,7 +17260,7 @@ mod cube_least_level_tests {
     /// Calls in the emitted function (FUNCTION_BLOCK `INST_CALL` records).
     fn calls(dxil: &[u8]) -> usize {
         let mut n = 0;
-        super::dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, _| n += usize::from(blk == Some(12) && code == 34));
         n
     }
 
