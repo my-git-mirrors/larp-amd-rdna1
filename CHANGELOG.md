@@ -7,11 +7,14 @@ All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed i
 
 ## [Unreleased] – larp-amd-rdna1 (`rt-off`)
 
-- `9e06a32` (2026-12-09) Update README.md and CHANGELOG.md for larp-amd-rdna1 (amd-4.6.1 base)
-- `4ab5f2e` (2026-12-07) Fix no-RT indoor ambient darkening when looking away from light sources
-- `08f8a5c` (2026-12-07) Fix mesh-fallback shader cache key prefix length for upstream KEYED
-- `e671375` (2026-12-07) Reset CHANGELOG.md for larp-amd-rdna1 from last larp-amd commit
-- `727525e` (2026-12-07) Add AMD RDNA1 compatibility (mesh-as-compute, barycentrics, no-RT lighting, FSR AA)
+- `dc7a5b1` (2026-12-09) Add Tested on hardware section to README.md
+- `3ced1dd` (2026-12-09) Add GitHub Actions autobuild and release workflow (exe zip on push)
+- `918f64e` (2026-12-09) Switch CHANGELOG.md to per-commit log from 2026.12.06-amd-4.3-test1 onwards
+- `4fd7344` (2026-12-09) Update README.md and CHANGELOG.md for larp-amd-rdna1 (amd-4.6.1 base)
+- `685822b` (2026-12-07) Fix no-RT indoor ambient darkening when looking away from light sources
+- `c74c720` (2026-12-07) Fix mesh-fallback shader cache key prefix length for upstream KEYED
+- `63d2c3f` (2026-12-07) Reset CHANGELOG.md for larp-amd-rdna1 from last larp-amd commit
+- `92655fa` (2026-12-07) Add AMD RDNA1 compatibility (mesh-as-compute, barycentrics, no-RT lighting, FSR AA)
 
 ## [amd-4.6.1] – 2026-12-08 (upstream)
 
