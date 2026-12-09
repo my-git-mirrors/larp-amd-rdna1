@@ -456,6 +456,9 @@ pub(crate) struct Hosted {
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
     rest: D3D12_RESOURCE_STATES,
+    /// True for streamed mip-handle textures (placed in dedicated transient
+    /// heaps apart from permanent loaded textures).
+    transient: bool,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -520,15 +523,19 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
+            transient: false,
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
         })
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. `None`: the description is no texture's. Placed in the
+    /// transient pool (`Pool 3`) so leaving a scene lets blocks empty cleanly.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.transient = true;
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as
@@ -576,7 +583,7 @@ impl Hosted {
             .get_or_init(|| {
                 let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
                 let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+                let Some(texture) = crate::resource::placed_host_texture(&self.title, self.transient) else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
@@ -845,14 +852,48 @@ impl Late {
     }
 }
 
+fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Option<u64> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
+        Bytes::Dropped => return None,
+        Bytes::Read(_, bytes) => bytes,
+        Bytes::Waiting | Bytes::Reading => 0,
+    };
+    drop(guard);
+    settled.notify_all();
+    Some(freed)
+}
+
+fn settle_reading(
+    state: &Mutex<Bytes>,
+    settled: &std::sync::Condvar,
+    to: Bytes,
+    reserved: u64,
+    by_drain: bool,
+    release_bytes: impl FnOnce(u64),
+) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = matches!(*guard, Bytes::Reading);
+    if kept {
+        *guard = to;
+    }
+    drop(guard);
+    settled.notify_all();
+    if !kept && !by_drain {
+        release_bytes(reserved);
+    }
+    kept
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
+/// other reader (a drain waits for it when `wait_if_reading` is true) or of no
+/// use any more. `by_drain`: a drain reads what the texture threads have not
+/// reached (and ignores [`BOUND`]); background reads leave an upload over the
+/// upload bound to the drain.
+fn read_late(late: &Late, by_drain: bool, wait_if_reading: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        while wait_if_reading && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -864,16 +905,7 @@ fn read_late(late: &Late, by_drain: bool) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
+    let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
@@ -920,10 +952,20 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+    if !settle_reading(
+        &late.state,
+        &late.settled,
+        Bytes::Read(detiled.then_some((buffer, offset)), counted),
+        f.total,
+        by_drain,
+        |n| with_queue(|q| q.bytes = q.bytes.saturating_sub(n)),
+    ) {
+        // Released while it was read: the bytes may be anything; queue accounting was undone above.
         add(READ_RELEASED, 1);
         return;
+    }
+    if !by_drain {
+        notify_ready_uploads();
     }
     #[cfg(feature = "diagnostics")]
     add(if by_drain { DRAIN_READ_US } else { LATE_US }, began.elapsed().as_micros() as u64);
@@ -956,28 +998,88 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
-            }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
-                None
+struct LatePool {
+    queue: Mutex<std::collections::VecDeque<(Arc<Late>, bool)>>,
+    wake: std::sync::Condvar,
+}
+
+fn late_pool() -> Option<&'static Arc<LatePool>> {
+    static POOL: OnceLock<Option<Arc<LatePool>>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 4);
+        let workers = std::env::var("LARP_TEX_WORKERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default_workers, |n| n.clamp(1, 8));
+        let pool = Arc::new(LatePool {
+            queue: Mutex::new(std::collections::VecDeque::new()),
+            wake: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0usize;
+        for idx in 0..workers {
+            let p = pool.clone();
+            let name = if workers == 1 { "larp-textures".to_string() } else { format!("larp-textures-{idx}") };
+            let res = std::thread::Builder::new().name(name).spawn(move || {
+                crate::host::frame_thread();
+                loop {
+                    let item = {
+                        let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    read_late(&item.0, item.1, false);
+                }
+            });
+            match res {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    tracing::warn!("texture events: failed to spawn texture worker {idx}: {e}");
+                }
             }
         }
-    });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+        if spawned == 0 {
+            tracing::warn!("texture events: no texture threads, the drains read the textures' bytes");
+            return None;
+        }
+        tracing::info!("texture events: {spawned} background detile/upload worker(s) (LARP_TEX_WORKERS)");
+        Some(pool)
+    })
+    .as_ref()
+}
+
+/// Hands `late` to the texture worker pool, started at the first one. Without
+/// workers the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    if let Some(pool) = late_pool() {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back((late.clone(), false));
+        drop(q);
+        pool.wake.notify_one();
+    }
+}
+
+/// Pushes still-`Waiting` items to the front of the texture worker pool with
+/// `by_drain = true` so all worker threads help drain a burst in parallel with
+/// the submit thread.
+fn send_late_urgent(unread: &[Arc<Late>]) {
+    let Some(pool) = late_pool() else { return };
+    let mut pushed = 0usize;
+    let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+    // Push in reverse so `unread[0]` sits at the very front while the submit
+    // thread scans from the back, minimizing contention on the same item.
+    for late in unread.iter().rev() {
+        if matches!(*late.state(), Bytes::Waiting) {
+            q.push_front((late.clone(), true));
+            pushed += 1;
+        }
+    }
+    drop(q);
+    if pushed > 0 {
+        pool.wake.notify_all();
     }
 }
 
@@ -2639,14 +2741,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
-                drop(state);
-                p.late.settled.notify_all();
+                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+                freed += bytes;
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -3613,6 +3709,62 @@ pub(crate) struct Drained {
     pub(crate) mirrors: Vec<u64>,
 }
 
+static READY_WAKE: (Mutex<bool>, std::sync::Condvar) =
+    (Mutex::new(false), std::sync::Condvar::new());
+
+/// Wakes `larp-tex-record` when background `read_late` finishes an upload.
+pub(crate) fn notify_ready_uploads() {
+    let (lock, cv) = &READY_WAKE;
+    if let Ok(mut ready) = lock.lock() {
+        *ready = true;
+        cv.notify_one();
+    }
+}
+
+/// Blocks until background `read_late` signals new ready uploads.
+pub(crate) fn wait_for_ready_uploads() {
+    let (lock, cv) = &READY_WAKE;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*ready {
+        ready = cv.wait(ready).unwrap_or_else(|e| e.into_inner());
+    }
+    *ready = false;
+}
+
+/// Drains the longest prefix of `q.uploads` whose bytes are already finished
+/// (`Bytes::Read` or `Bytes::Dropped`), preserving exact event order and leaving
+/// `q.mirrors`, `q.unbind`, and any unread/`own_writes` uploads for `take()`.
+pub(crate) fn take_ready_uploads() -> Vec<Upload> {
+    with_queue(|q| {
+        let ready_len = q
+            .uploads
+            .iter()
+            .take_while(|p| matches!(*p.late.state(), Bytes::Read(..) | Bytes::Dropped))
+            .count();
+        if ready_len == 0 {
+            return Vec::new();
+        }
+        let mut uploads = Vec::with_capacity(ready_len);
+        for p in q.uploads.drain(..ready_len) {
+            let late = p.late;
+            late.hosted.queued.fetch_sub(1, Relaxed);
+            let (from, counted) = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
+                Bytes::Read(Some((buffer, offset)), counted) => (Some((buffer, offset, late.shape.clone())), counted),
+                Bytes::Read(None, counted) => (None, counted),
+                _ => (None, 0),
+            };
+            q.bytes = q.bytes.saturating_sub(counted);
+            if let Some((_, _, shape)) = &from
+                && let Some(Some(f)) = shape.footprints.get()
+            {
+                add(COPIES, f.parts.len() as u64);
+            }
+            uploads.push(Upload { hosted: late.hosted.clone(), from });
+        }
+        uploads
+    })
+}
+
 /// What waits for the submission about to start (`Host::texture_send`):
 /// the uploads in event order, those that waited without bytes read and
 /// detiled now. None if nothing waits.
@@ -3638,8 +3790,16 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        if unread.len() > 1 {
+            send_late_urgent(&unread);
+        }
+        // Claim Waiting items from the back without blocking on items workers
+        // are already reading from the front; then wait for any still in flight.
+        for late in unread.iter().rev() {
+            read_late(late, true, false);
+        }
         for late in &unread {
-            read_late(late, true);
+            read_late(late, true, true);
         }
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
@@ -4906,5 +5066,69 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Condvar, Mutex};
+
+    use super::{Bytes, drop_for_release, settle_reading};
+
+    #[test]
+    fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
+        let unrelated = 4096u64;
+        let f_total = 16384u64;
+
+        // Non-drain thread reserves f.total in q.bytes, is released while Bytes::Reading,
+        // and settle_reading undoes only f.total while preserving unrelated upload bytes.
+        let mut q_bytes = unrelated + f_total;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+
+        // Release during Reading keeps reservation untouched until settle_reading observes it.
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(q_bytes, unrelated + f_total);
+
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, f_total), f_total, false, |n| {
+            q_bytes = q_bytes.saturating_sub(n);
+        });
+        assert!(!kept);
+        assert_eq!(q_bytes, unrelated);
+
+        // Drain path does not reserve q.bytes and must not subtract f.total on release.
+        let drain_state = Mutex::new(Bytes::Reading);
+        let drain_settled = Condvar::new();
+        assert_eq!(drop_for_release(&drain_state, &drain_settled), Some(0));
+        let mut drain_q_bytes = unrelated;
+        let kept_drain = settle_reading(&drain_state, &drain_settled, Bytes::Read(None, 0), f_total, true, |n| {
+            drain_q_bytes = drain_q_bytes.saturating_sub(n);
+        });
+        assert!(!kept_drain);
+        assert_eq!(drain_q_bytes, unrelated);
+
+        // Normal completion without release keeps the reservation until a later release.
+        let mut normal_q_bytes = unrelated + f_total;
+        let normal_state = Mutex::new(Bytes::Reading);
+        let normal_settled = Condvar::new();
+        let kept_normal =
+            settle_reading(&normal_state, &normal_settled, Bytes::Read(None, f_total), f_total, false, |n| {
+                normal_q_bytes = normal_q_bytes.saturating_sub(n);
+            });
+        assert!(kept_normal);
+        assert_eq!(normal_q_bytes, unrelated + f_total);
+        let freed = drop_for_release(&normal_state, &normal_settled).expect("Read transitions to Dropped");
+        normal_q_bytes = normal_q_bytes.saturating_sub(freed);
+        assert_eq!(normal_q_bytes, unrelated);
+    }
+
+    #[test]
+    fn drop_for_release_handles_waiting_and_is_idempotent_when_already_dropped() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(drop_for_release(&state, &settled), None);
     }
 }

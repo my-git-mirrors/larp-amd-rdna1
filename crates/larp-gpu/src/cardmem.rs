@@ -82,6 +82,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::HudLayers
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -100,6 +101,12 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The launch's `--card-budget` override, if any.
+pub(crate) fn asked() -> Option<u64> {
+    let b = ASKED.load(Relaxed);
+    (b != 0).then_some(b)
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -151,15 +158,21 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none.
+/// (and after [`HELD`] where none begins). `None`: the system reports none,
+/// or no host is made yet (the frame line's telemetry asks too, and must
+/// not make one).
 fn look() -> (Option<Figures>, u64) {
+    // Before the look is kept: a later caller with a host gets its own.
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (None, 0);
+    };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
@@ -268,7 +281,13 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => {
+            if crate::host::is_uma_if_ready() {
+                *BY_BUDGET.get_or_init(|| true)
+            } else {
+                figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER))
+            }
+        }
     })
 }
 
@@ -330,7 +349,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::base_block()),
             mb(all.saturating_sub(pooled))
         )
     });

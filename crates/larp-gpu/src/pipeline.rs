@@ -60,20 +60,10 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
-    /// A mesh program lowered as compute + passthrough VS (hosts without mesh shaders).
-    mesh_fallback: OnceLock<Option<TranslatedMeshFallback>>,
-    /// Hook role for the no-RT screen-space indirect-lighting stand-in (`crate::ambient`).
-    pub(crate) ambient: Option<crate::ambient::Role>,
-}
-
-/// Mesh-as-compute fallback translation of a mesh shader.
-pub(crate) struct TranslatedMeshFallback {
-    pub(crate) compute: Translated,
-    pub(crate) fallback: larp_shader::emit::MeshFallback,
 }
 
 impl std::fmt::Debug for Shader {
@@ -119,11 +109,9 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
-                mesh_fallback: OnceLock::new(),
-                ambient: crate::ambient::role(bytes),
             })
         })
         .clone()
@@ -227,6 +215,16 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader: translated"
                     ),
+                    // One of the title's known ones (#81): counted, and said in one line for all.
+                    Err(e) if known::harmless(self.stage, &self.hash, e) => {
+                        tracing::debug!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader: does not translate, its pipelines' draws are dropped (known, harmless, see #81)"
+                        );
+                        known::met();
+                    }
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -317,34 +315,6 @@ impl Shader {
             },
         )
     }
-
-    /// Mesh-as-compute + passthrough VS fallback for GPUs without hardware mesh shaders.
-    pub(crate) fn mesh_fallback(&self) -> Option<&TranslatedMeshFallback> {
-        self.mesh_fallback
-            .get_or_init(|| {
-                if self.stage != "mesh" {
-                    return None;
-                }
-                let zone = larp_tracy::zone!("shader translation (mesh fallback)", "{}", self.hash);
-                crate::descriptor::host::probe_view_limit();
-                let c = larp_shader::Container::parse(&self.container).ok()?;
-                let programs = match c.part(larp_shader::FourCC::DXIL) {
-                    Some(part) => larp_shader::native_programs(part.data).ok()?,
-                    None => Vec::new(),
-                };
-                let fb = match crate::shader_cache::host_mesh_fallback(&self.container) {
-                    Ok(fb) => fb,
-                    Err(e) => {
-                        tracing::warn!(hash = %self.hash, error = %e, "mesh fallback: does not translate");
-                        return None;
-                    }
-                };
-                drop(zone);
-                let compute = native_half(fb.compute.clone(), programs);
-                Some(TranslatedMeshFallback { compute, fallback: fb })
-            })
-            .as_ref()
-    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -396,12 +366,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = if first.stage == "mesh" && !crate::host::host().is_some_and(|h| h.mesh_shaders()) {
-        &first.mesh_fallback()?.fallback.vertex.dxil
-    } else {
-        &first.translated()?.host.dxil
-    };
-    let host = match larp_shader::emit::quad_mask_ps(first_dxil) {
+    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -422,11 +387,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
-        mesh_fallback: OnceLock::new(),
-        ambient: None,
     }))
 }
 
@@ -772,7 +735,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
-    graphics: Option<Box<host::GraphicsState>>,
+    graphics: Option<Arc<host::GraphicsState>>,
     mut record: created::Record,
     iid: *const Iid,
     out: *mut This,
@@ -973,7 +936,7 @@ pub(crate) extern "system" fn create_stream(
         }
         at = end;
     }
-    hand_out(shaders, Some(Box::new(graphics)), record, iid, out)
+    hand_out(shaders, Some(Arc::new(graphics)), record, iid, out)
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -994,9 +957,13 @@ static FUNCTIONS: Table<24> = {
 };
 
 mod blobs;
+pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
 pub(crate) mod host;
+mod known;
 mod make;
+mod manifest;
+pub(crate) mod samplers;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1016,6 +983,8 @@ pub(crate) fn removal_note() -> String {
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
+
+pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
@@ -1039,6 +1008,12 @@ pub fn holding_input() -> bool {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+/// The detour that calls [`wait_until_all_made`] is placed
+/// (`make::render_phases_hooked`).
+pub fn render_phases_hooked() {
+    make::render_phases_hooked();
 }
 
 /// Before the host device is made (`blobs::prepare_host`).

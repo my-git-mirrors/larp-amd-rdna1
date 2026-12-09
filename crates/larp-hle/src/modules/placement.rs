@@ -39,7 +39,20 @@
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
 //!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//!   whose cores are all alike to the process binds nothing. A CPU whose
+//!   fastest cores sit under several third-level caches of one size (a
+//!   symmetric multi-CCD part) counts as all alike: binding the title to one
+//!   CCD gave more long frames while streaming (#1802).
+//! - `ccd`: as `fast`, but on such a CPU the title's threads are bound to the
+//!   first CCD that holds all of the console's processors (the placement of
+//!   #1223, for CPU-bound runs that gain from one shared cache).
+//! - `spread`: the process is not bound, and a mask of console processors is
+//!   translated through the host's logical processors ordered fastest-first
+//!   with each physical core's first logical processor before any core's
+//!   second (and so on). This spreads title worker threads across distinct
+//!   physical cores and avoids SMT sibling contention on single-CCD CPUs
+//!   (such as an 8-core / 16-thread 5800X3D) where `ccd` does nothing and
+//!   `title` cannot give each console processor a core of its own.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -172,11 +185,46 @@ fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     Ok(found)
 }
 
+/// The processors under the largest L3 cache(s), restricted to the fastest core class.
+///
+/// On symmetric multi-CCD CPUs the equally sized L3 domains are unioned (the
+/// cores are all alike), unless `one_domain` (`LARP_CORES=ccd`): then the
+/// lowest-numbered domain is picked when it can provide all console
+/// processors; otherwise the union is kept.
+fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64 {
+    let largest = caches
+        .iter()
+        .filter(|(_, mask)| *mask & fast != 0)
+        .map(|(size, _)| *size)
+        .max();
+    let Some(largest) = largest else {
+        return 0;
+    };
+    let mut masks: Vec<u64> = caches
+        .iter()
+        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
+        .map(|(_, mask)| *mask & fast)
+        .collect();
+    masks.sort_unstable();
+    masks.dedup();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if one_domain
+        && masks.len() > 1
+        && let Some(mask) = masks
+            .iter()
+            .copied()
+            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
+    {
+        return mask;
+    }
+    masks.into_iter().fold(0, |all, mask| all | mask)
+}
+
 /// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where the
-/// sizes of those caches differ (a processor with the stacked cache on one
-/// half of its cores), else all of that class. `None` where the host does
-/// not describe its cores or has several processor groups.
+/// the fastest class, those under the largest third-level cache where cache
+/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
+/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
+/// does not describe its cores or has several processor groups.
 fn better() -> Option<u64> {
     /// A cache's entry: its level at 8, its size at 12, its processors'
     /// mask at 40 and their group at 48.
@@ -192,15 +240,20 @@ fn better() -> Option<u64> {
         .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
         .filter(|cache| cache.1 & fast != 0)
         .collect();
-    let largest = caches.iter().map(|cache| cache.0).max();
-    let under = caches.iter().filter(|cache| Some(cache.0) == largest).fold(0, |all, cache| all | cache.1);
+    let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
     Some(if under & fast != 0 { under & fast } else { fast })
 }
 
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
     Fast,
+    /// `fast`, with one CCD picked on a symmetric multi-CCD CPU.
+    Ccd,
+    /// Translates title masks onto logical processors ordered fastest-first,
+    /// taking each physical core's first logical processor before any core's
+    /// second (spreading across distinct physical cores).
+    Spread,
     Title,
     Free,
 }
@@ -209,20 +262,24 @@ enum Mode {
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
         mode
     })
+}
+
+/// `LARP_CORES` (`fast`, `ccd`, `spread`, `title` or `free`), as
+/// [`larp_core::switch::word`] reads it: anything else is [`Mode::Fast`].
+fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "ccd", "spread", "title", "free"]) {
+        Some("ccd") => Mode::Ccd,
+        Some("spread") => Mode::Spread,
+        Some("title") => Mode::Title,
+        Some("free") => Mode::Free,
+        _ => Mode::Fast,
+    }
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
@@ -242,7 +299,7 @@ pub fn start() {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Ccd) { chosen() } else { None })
 }
 
 fn chosen() -> Option<usize> {
@@ -367,9 +424,10 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread: in [`Mode::Fast`] / [`Mode::Ccd`] not
+/// passed on (the module's text; the answer is the mask the thread is taken to
+/// have, the better cores); in [`Mode::Spread`] remapped across distinct
+/// physical cores first; in the other modes the host's call as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
@@ -382,7 +440,22 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             });
             bound
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        None => {
+            // Auto-spread across distinct physical cores on symmetric CPUs when
+            // `Mode::Fast` (default) leaves `bound_to() == None`, as well as in
+            // explicit `Mode::Spread`. `LARP_CORES=free` / `title` bypasses this.
+            let effective = if matches!(mode(), Mode::Fast | Mode::Spread) {
+                match placed_spread(mask as u64) {
+                    Placed::Host(mapped) => mapped as usize,
+                    Placed::AsItIs | Placed::Dropped => mask,
+                }
+            } else {
+                mask
+            };
+            host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(
+                thread, effective,
+            )
+        }
     }
 }
 
@@ -443,6 +516,101 @@ fn placed(mask: u64) -> Placed {
     }
 }
 
+/// Logical processors ordered fastest efficiency class first (stable by lowest
+/// processor index per physical core), taking each physical core's first
+/// logical processor before any core's second, and so on.
+///
+/// `cores` lists `(efficiency_class, logical_processor_mask)` for each
+/// physical core; entries with an empty mask are ignored.
+fn spread_logical_order(cores: &[(u8, u64)]) -> Vec<u8> {
+    let mut sorted: Vec<(u8, u64)> = cores.iter().copied().filter(|&(_, mask)| mask != 0).collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.trailing_zeros().cmp(&b.1.trailing_zeros())));
+
+    let mut order = Vec::new();
+    let mut remaining: Vec<u64> = sorted.into_iter().map(|(_, mask)| mask).collect();
+    loop {
+        let mut pushed = false;
+        for mask in &mut remaining {
+            if *mask != 0 {
+                let bit = mask.trailing_zeros() as u8;
+                order.push(bit);
+                *mask &= *mask - 1;
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+    }
+    order
+}
+
+/// Remaps a processor mask by replacing each set bit `i` with `order[i]`
+/// (keeping bit `i` as-is if `i >= order.len()`).
+fn remap_spread_mask(mask: u64, order: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for i in 0..u64::BITS as usize {
+        if mask & (1u64 << i) == 0 {
+            continue;
+        }
+        let to = order.get(i).map_or(i, |&p| p as usize);
+        if to < u64::BITS as usize {
+            out |= 1u64 << to;
+        }
+    }
+    out
+}
+
+/// The host's logical processors of group 0 in physical-core-first spread order
+/// (`LARP_CORES=spread`).
+fn spread_order() -> Option<&'static [u8]> {
+    static ORDER: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ORDER
+        .get_or_init(|| match classed_cores() {
+            Ok(cores) => {
+                let order = spread_logical_order(&cores);
+                if order.is_empty() {
+                    tracing::info!(
+                        "thread placement: LARP_CORES=spread found no processors in group 0; \
+                         the title's placement of its threads is not passed on"
+                    );
+                    return None;
+                }
+                tracing::info!(
+                    order = ?order,
+                    "thread placement: LARP_CORES=spread maps console processors across distinct physical cores first"
+                );
+                Some(order)
+            }
+            Err(why) => {
+                tracing::info!(
+                    "thread placement: LARP_CORES=spread could not read host cores ({}); \
+                     the title's placement of its threads is not passed on",
+                    match why {
+                        NoCores::NotTold => "it would not describe its cores".to_owned(),
+                        NoCores::Groups => "its processors are in more than one group".to_owned(),
+                        NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
+                    }
+                );
+                None
+            }
+        })
+        .as_deref()
+}
+
+fn placed_spread(mask: u64) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    match spread_order() {
+        Some(order) => {
+            let mapped = remap_spread_mask(mask, order);
+            if mapped != 0 { Placed::Host(mapped) } else { Placed::Dropped }
+        }
+        None => Placed::Dropped,
+    }
+}
+
 /// Says each mask of console processors the title places threads with once,
 /// with what became of it.
 fn said(mask: u64, host: Option<u64>, done: bool) {
@@ -476,7 +644,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Spread => placed_spread(asked.mask as u64),
+        _ => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -509,5 +681,146 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processthreads-*",
         ],
         exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode, remap_spread_mask, spread_logical_order};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn cores_mode_reads_each_word_whatever_its_case() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        assert_eq!(parse_mode(None), Mode::Fast, "unset");
+        assert_eq!(mode("fast"), Mode::Fast);
+        assert_eq!(mode("ccd"), Mode::Ccd);
+        assert_eq!(mode("spread"), Mode::Spread);
+        assert_eq!(mode("SPREAD"), Mode::Spread);
+        assert_eq!(mode(" Spread\r"), Mode::Spread);
+        assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("free"), Mode::Free);
+        assert_eq!(mode("FREE"), Mode::Free);
+        assert_eq!(mode(" Title\r"), Mode::Title);
+    }
+
+    #[test]
+    fn spread_order_visits_each_physical_core_before_smt_siblings() {
+        // 8C/16T single-CCD CPU (e.g. 5800X3D) with Windows-style adjacent SMT pairs.
+        let cores: Vec<(u8, u64)> = (0..8).map(|c| (0, 0b11u64 << (c * 2))).collect();
+        let order = spread_logical_order(&cores);
+        assert_eq!(order, vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]);
+        // Console processors 0..8 land on 8 distinct physical cores (no SMT contention).
+        assert_eq!(remap_spread_mask(0x00ff, &order), 0b0101_0101_0101_0101);
+        // The 5 recording threads (console processors 8..=12) land on 5 distinct physical cores.
+        assert_eq!(remap_spread_mask(0x1f00, &order), 0b0000_0010_1010_1010);
+    }
+
+    #[test]
+    fn spread_order_prefers_faster_efficiency_class_and_handles_non_smt() {
+        // 4 SMT-2 P-cores (class 1) at 0..8 and 4 non-SMT E-cores (class 0) at 8..12.
+        let mut hybrid: Vec<(u8, u64)> = (8..12).map(|p| (0, 1u64 << p)).collect();
+        hybrid.extend((0..4).map(|c| (1, 0b11u64 << (c * 2))));
+        assert_eq!(
+            spread_logical_order(&hybrid),
+            vec![0, 2, 4, 6, 8, 9, 10, 11, 1, 3, 5, 7]
+        );
+
+        let non_smt: Vec<(u8, u64)> = (0..8).map(|p| (0, 1u64 << p)).collect();
+        assert_eq!(spread_logical_order(&non_smt), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn cores_mode_reads_empty_and_other_values_as_fast() {
+        let mode = |v: &str| parse_mode(Some(OsStr::new(v)));
+        for value in ["", " ", "fre", "freely", "1"] {
+            assert_eq!(mode(value), Mode::Fast, "{value:?}");
+        }
+    }
+
+    /// A 5950X / 7950X / 9950X: two CCDs of 8 cores (16 processors) under
+    /// two 32 MiB caches.
+    const FIRST: u64 = 0xffff;
+    const SECOND: u64 = 0xffff_0000;
+
+    #[test]
+    fn symmetric_l3_domains_are_all_alike_by_default() {
+        // #1802: binding the title to one CCD gave more long frames.
+        assert_eq!(
+            largest_cache_mask(&[(32, SECOND), (32, FIRST)], FIRST | SECOND, false),
+            FIRST | SECOND
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_choose_one_console_sized_domain_with_ccd() {
+        assert_eq!(
+            largest_cache_mask(&[(32, SECOND), (32, FIRST)], FIRST | SECOND, true),
+            FIRST
+        );
+    }
+
+    #[test]
+    fn symmetric_l3_domains_smaller_than_console_keep_the_union() {
+        let first = 0x0fff;
+        let second = 0x0fff_0000;
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, first), (32, second)], first | second, one_domain),
+                first | second
+            );
+        }
+    }
+
+    #[test]
+    fn symmetric_l3_tie_uses_the_exact_console_processor_threshold() {
+        let fourteen = (1u64 << CONSOLE_PROCESSORS) - 1;
+        let second_fourteen = fourteen << 16;
+        assert_eq!(
+            largest_cache_mask(&[(32, second_fourteen), (32, fourteen)], fourteen | second_fourteen, true),
+            fourteen
+        );
+
+        let thirteen = (1u64 << (CONSOLE_PROCESSORS - 1)) - 1;
+        let second_thirteen = thirteen << 16;
+        assert_eq!(
+            largest_cache_mask(&[(32, second_thirteen), (32, thirteen)], thirteen | second_thirteen, true),
+            thirteen | second_thirteen
+        );
+    }
+
+    #[test]
+    fn unequal_l3_sizes_keep_the_largest_domain() {
+        // An X3D part: the stacked-cache CCD, in either mode.
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(32, FIRST), (96, SECOND)], FIRST | SECOND, one_domain),
+                SECOND
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_largest_l3_domain_keeps_existing_selection() {
+        let larger_cache = 0x0fff;
+        let smaller_cache = 0xffff_0000;
+        for one_domain in [false, true] {
+            assert_eq!(
+                largest_cache_mask(&[(96, larger_cache), (32, smaller_cache)], larger_cache | smaller_cache, one_domain),
+                larger_cache
+            );
+        }
+    }
+
+    #[test]
+    fn selected_l3_mask_is_limited_to_the_fastest_class() {
+        let first = 0xffff;
+        let fastest = 0x00ff;
+        assert_eq!(largest_cache_mask(&[(96, first)], fastest, false), fastest);
+    }
+
+    #[test]
+    fn no_l3_cache_data_returns_an_empty_mask() {
+        assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
     }
 }

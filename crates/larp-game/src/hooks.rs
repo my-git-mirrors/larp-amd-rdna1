@@ -338,31 +338,49 @@ pub struct Capacities {
     pub alias_page_table_uses: [(usize, [u8; 3]); 4],
 }
 
-/// The title's range allocator with 16-bit node indices (its node array
-/// `[+0x908F020]`, 20-byte nodes on two doubly linked lists between a head
-/// and a tail sentinel; each slot's 48-byte record at `[+0x908EFF0]` names
-/// a node for each of its two ranges), and the race that breaks its lists.
-///
-/// `slot_ensure(owner, size, slot)` reads a slot's two range sizes with no
-/// lock held, then frees and allocates each range through functions that
-/// each take the allocator's lock for themselves. Two worker threads that
-/// ensure the same slot at once both find it too small and both allocate its
-/// node, which links a live node twice; the lists then hold a cycle (a worker
-/// walks it forever, the frame never begins and the title's watchdog ends it
-/// with a write to 0 at +0x2215C35) or a -1 link. Holding the allocator's own
-/// recursive lock across the whole of `slot_ensure` keeps the lists whole.
-///
-/// Found and fixed in VIctory (pull request 466), ported through larp-linux;
-/// the lock functions are the pager's (`StreamPager::lock_fn`, `unlock_fn`).
+/// The title's 16-bit range allocator, whose two defects are issue #395's:
+/// the slot ensure reads a slot's two sizes outside the allocator's lock and
+/// only then runs helpers that each lock around themselves, so two workers
+/// can both pass the size test on one slot and overwrite a live node (the
+/// lists take a cycle: a walker spins, or a link becomes -1); and
+/// `is_free_node` accepts -1 as an index, which the merge then scales by the
+/// node's 20 bytes into a write far outside the array. Both fixes are ported
+/// from Victory-xmem (`crates/victory-loader/src/range_allocator.rs`,
+/// upstream PR #466, by vMohammad24, GPL-3.0-or-later; ported 2026-12-06):
+/// same sites, same mechanism, with the detour's relay and copy of the
+/// displaced instructions built by `larp_loader::detour` (`apps/larp`
+/// `hooks.rs` `range_allocator`).
 #[derive(Debug, Clone, Copy)]
 pub struct RangeAllocator {
-    /// `slot_ensure(owner, size, slot) -> u64`, whose only caller is `+0x82CD41`.
+    /// `slot_ensure(this, size, slot) -> usize` (`+0xBC0380`, `.pdata`
+    /// `0xBC0380..0xBC0442`, one caller at `+0x82CD41`): reads slot A's and
+    /// slot B's sizes, then frees and allocates on whichever is short, and
+    /// ends in a tail call that reads the slot again. Wrapped whole so the
+    /// read, the four helper calls and the tail call are one step under the
+    /// allocator's lock.
     pub slot_ensure: Function,
-    /// Offsets in the image of the allocator's lock token and of the title's
-    /// recursive lock's enter and leave functions.
+    /// Offset in the image of the allocator's recursive critical section:
+    /// the lock object, its lock entry (`+0x4B40`, which counts its owner's
+    /// re-entries) and its unlock entry (`+0x4D9DAB0`). The helpers the slot
+    /// ensure calls take the same object, so the wrapper's lock nests.
+    pub lock_object: usize,
     pub lock: usize,
-    pub lock_fn: usize,
-    pub unlock_fn: usize,
+    pub unlock: usize,
+    /// `is_free_node`'s head check (`+0xAD52DB`), `je` -> `jbe`: the two
+    /// list heads are the array's last two nodes (`capacity-2`,
+    /// `capacity-1`), so "from the lower head up" is exactly the out-of-range
+    /// half, -1 included, and every legal node index means what it did.
+    pub is_free_node_head: Load,
+    /// Offsets in the image of the allocator's globals: the node array's
+    /// capacity (u32, `+0x908F01C`), the free-range watermark (u16,
+    /// `+0x908F02E`) and the two reserved list heads (u16,
+    /// `+0x908F030`/`+0x908F032`), which the init at `+0x5BA9270` sets to
+    /// the capacity's last two nodes. Logged once at the first slot ensure,
+    /// to see on the running image that they are what the patch assumes.
+    pub capacity: usize,
+    pub watermark: usize,
+    pub head_a: usize,
+    pub head_b: usize,
 }
 
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
@@ -681,6 +699,25 @@ pub struct SettingsManager {
     /// block otherwise. The title's menu pages change a setting so: a copy
     /// of the current block, the field changed, this call.
     pub set_slot: usize,
+}
+
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// for the whole session. The hold puts that value back where the title's
+/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
+/// written only by the title's settings apply and never clobbered, so the
+/// hold never writes it.
+///
+/// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
 }
 
 /// The streaming pager's entry points, which the layer's allocator
@@ -1169,8 +1206,18 @@ pub struct Speech {
 ///
 /// Seen on one PC on its first runs, with the default playback device's
 /// spatial sound never set; after it was set once (Windows Sonic for
-/// Headphones, then Off again) the setup succeeded every time. Which call
-/// failed is not known.
+/// Headphones, then Off again) the setup succeeded every time. On 1.0.2.1,
+/// `aud_engine_init_devices_q` (`title+0x43A_EA20`) delegates device setup to
+/// `SpatialAudioInit::init` (`title+0x1E7_F580`), which runs the COM chain
+/// `IMMDevice::Activate(IID_ISpatialAudioClient)` ->
+/// `GetSupportedAudioObjectFormatEnumerator` -> `GetCount` ->
+/// `IsAudioObjectFormatSupported` -> `ActivateSpatialAudioStream`. Virtual
+/// audio routers such as SteelSeries GG Sonar (#2451) or misconfigured
+/// default endpoints (#3044) fail in this chain and return 0.
+/// [`SpatialAudioInit`] (`larp_hle::spatial_fallback`) diagnoses the failing
+/// COM call and recovers via stereo retry or active physical endpoint
+/// fallback; `AudioMixUnlock` remains the last-resort deadlock guard if zero
+/// endpoints on the system support spatial audio.
 #[derive(Debug, Clone, Copy)]
 pub struct AudioMixUnlock {
     /// Offset in the image of the early return's `je rel32` (after the
@@ -1201,6 +1248,38 @@ impl AudioMixUnlock {
     }
 }
 
+/// The title's spatial audio endpoint initializer (`title+0x1E7_F580` on
+/// 1.0.2.1), called from `aud_engine_init_devices_q` (`title+0x43A_EA20`)
+/// with the selected `IMMDevice*`.
+///
+/// Inside `0x1E7_F580`, the title runs:
+/// 1. `IMMDevice::Activate(IID_ISpatialAudioClient)`
+/// 2. `ISpatialAudioClient::GetSupportedAudioObjectFormatEnumerator`
+/// 3. `IAudioFormatEnumerator::GetCount`
+/// 4. `ISpatialAudioClient::IsAudioObjectFormatSupported`
+/// 5. `ISpatialAudioClient::ActivateSpatialAudioStream`
+///
+/// When `*force_stereo` (`title+0x9AE_A534`, `u8`, read at `0x1E7_F739` and
+/// `0x1E7_F760`) is non-zero, the initializer forces stereo format selection.
+/// Detoured by `larp_hle::spatial_fallback` to diagnose COM failures and fall
+/// back to a working spatial endpoint while [`AudioMixUnlock`] remains the
+/// last-resort deadlock guard if no endpoint supports spatial audio.
+#[derive(Debug, Clone, Copy)]
+pub struct SpatialAudioInit {
+    /// `aud_spatial_init_q(this, device, headphones, device_changed, config) -> u32`
+    /// (`rcx`, `rdx`, `r8d`, `r9d`, `[rsp+0x28]`; returns 1 on success, 0 on failure).
+    pub init: Function,
+    /// Offset in the image of the title's `u8` force-stereo flag.
+    pub force_stereo_rva: usize,
+}
+
+/// The title's fence wait and its default comparison helper.
+#[derive(Debug, Clone, Copy)]
+pub struct FenceWait {
+    pub wait: Function,
+    pub default_compare: usize,
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1229,11 +1308,15 @@ pub struct Hooks {
     /// `WaitFrameEventX(origin)`. A record that has its token passes it,
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
+    pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
+    /// The title's 16-bit range allocator: its slot ensure wrapped in the
+    /// allocator's own lock, and its free-node check made to reject the -1
+    /// link (issue #395, `apps/larp` `hooks.rs` `range_allocator`).
     pub range_allocator: Option<RangeAllocator>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
@@ -1277,6 +1360,10 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
+    /// `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1284,7 +1371,9 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
+    pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1302,6 +1391,14 @@ pub struct Hooks {
 
 const HOOKS: &[Hooks] = &[Hooks {
     blake3: "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+    fence_wait: Some(FenceWait {
+        wait: Function {
+            rva: 0x4FB_0AD0,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            rip_relative: &[],
+        },
+        default_compare: 0x10_A330,
+    }),
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -1669,12 +1766,26 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x5EB_278D, [0x4C, 0x8D, 0x05]),
         ],
     }),
+    // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
     range_allocator: Some(RangeAllocator {
-        // push rsi; push rdi; push rbp; push rbx; sub rsp, 28h.
-        slot_ensure: Function { rva: 0xBC_0380, entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
-        lock: 0x76B_8E70,
-        lock_fn: 0x4B40,
-        unlock_fn: 0x4D9_DAB0,
+        slot_ensure: Function {
+            rva: 0xBC_0380,
+            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            rip_relative: &[],
+        },
+        lock_object: 0x76B_8E70,
+        lock: 0x4B40,
+        unlock: 0x4D9_DAB0,
+        // cmp word [908F030h], cx; je short (the free node's head check).
+        is_free_node_head: Load {
+            rva: 0xAD_52DB,
+            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
+            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+        },
+        capacity: 0x908_F01C,
+        watermark: 0x908_F02E,
+        head_a: 0x908_F030,
+        head_b: 0x908_F032,
     }),
     upscaler_mode: Some(UpscalerMode {
         pick: Function {
@@ -1730,6 +1841,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         restart_flag_at: 0x248B,
         set_slot: 0x40,
     }),
+    // The world LOD scale (a f32, reset to 1.0 at +0x1df504d and zeroed at
+    // +0x5c7c855) and the metres global it is made into. The latter is
+    // never clobbered: the hold does not write it.
+    lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
         view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
@@ -1990,11 +2105,146 @@ const HOOKS: &[Hooks] = &[Hooks {
         // push rsi, rdi, rbx; sub rsp, 20h.
         no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
     }),
+    spatial_audio_init: Some(SpatialAudioInit {
+        // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
+        init: Function {
+            rva: 0x1E7_F580,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        force_stereo_rva: 0x9AE_A534,
+    }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
         select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
+    }),
+    weather: Some(Weather {
+        // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
+        overtime_persist_patch: Load {
+            rva: 0x3E9_5141,
+            old: &[0x41, 0xB0, 0x01],
+            new: &[0x41, 0x88, 0xD8],
+        },
+        // mov ecx, [rip + 0x06C8DCB6] (m_forceTypeIndex).
+        clear_weather_persist: Function {
+            rva: 0x3EB_8510,
+            entry: &[0x8B, 0x0D, 0xB6, 0xDC, 0xC8, 0x06],
+            rip_relative: &[2],
+        },
+        // push rsi; sub rsp, 20h.
+        reset_weather_overrides: Function {
+            rva: 0x3E8_FC40,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        // push r15, r14, r13.
+        find_weather_in_season: Function {
+            rva: 0x237_0A60,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            rip_relative: &[],
+        },
+        // push rsi, rdi, rbx; sub rsp, 40h.
+        handoff_to_dynamic: Function {
+            rva: 0x237_0C10,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        // sub rsp, 38h; mov r8, rdx.
+        eval_offset_hours: Function {
+            rva: 0x237_0E40,
+            entry: &[0x48, 0x83, 0xEC, 0x38, 0x49, 0x89, 0xD0],
+            rip_relative: &[],
+        },
+        // mov edx, [rcx]; mov rax, [rip + 0x087D562F] (m_weatherSetsPtr).
+        get_prev_day_pattern: Function {
+            rva: 0x237_0F00,
+            entry: &[0x8B, 0x11, 0x48, 0x8B, 0x05, 0x2F, 0x56, 0x7D, 0x08],
+            rip_relative: &[5],
+        },
+        // push rsi; sub rsp, 50h.
+        update_dynamic: Function {
+            rva: 0x237_0F50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x50],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbx.
+        update_overtime: Function {
+            rva: 0x237_1B40,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            rip_relative: &[],
+        },
+        // push rsi, rdi; sub rsp, 28h.
+        weather_clock_save: Function {
+            rva: 0x288_0CB0,
+            entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 20h.
+        weather_clock_load: Function {
+            rva: 0x288_0D50,
+            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        calls: WeatherCalls {
+            lock_mutex: 0x000_4B40,
+            unlock_mutex: 0x4D9_DAB0,
+            condition_is_active: 0x00F_CE80,
+            get_ms_per_game_min: 0x036_39B0,
+            eval_dynamic_at_date: 0x158_12E0,
+            set_weather_cycle_season: 0x237_0890,
+            clear_forced_weather: 0x237_0E70,
+            start_overtime_weather: 0x237_0EB0,
+            find_segment_end_time: 0x237_1ED0,
+            find_segment_start_time: 0x237_1F30,
+            get_time_scale_for_tod: 0x434_5340,
+            frac_day_to_hms: 0x4EB_B950,
+            diff_seconds: 0x51A_CF50,
+            add_seconds: 0x51A_CFB0,
+            add_days: 0x51A_D0A0,
+            epoch_seconds: 0x535_1DC0,
+            days_since_year: 0x535_1DF0,
+        },
+        globals: WeatherGlobals {
+            story_cond_slots: 0x9DF_7A28,
+            story_cond_table_ptr: 0x9DF_7A30,
+            script_mutex: 0xAAD_44E0,
+            atmos_preset_mgr_ptr: 0x856_E340,
+            on_mission_flag: 0x9E4_0E38,
+            clock_paused_flag: 0x7F0_28B3,
+            clock: 0xAB5_CDC0,
+            frame_dt: 0xABB_EF4C,
+            clock_time_scale: 0xAB4_9E78,
+            day_offset: 0xAB4_6140,
+            time_offset: 0xAB4_6144,
+            over_type_idx: 0xAB4_61B0,
+            over_dur_ms: 0xAB4_61B4,
+            over_rem_ms: 0xAB4_61B8,
+            release_dur: 0xAB4_61C0,
+            persist_after_over: 0xAB4_61C5,
+            release_pending: 0xAB4_61C6,
+            hold_until_epoch_sec: 0xAB4_61C8,
+            force_type_idx: 0xAB4_61CC,
+            freeze_weather: 0xAB4_61D0,
+            script_trans_prev: 0xAB4_61E8,
+            script_trans_next: 0xAB4_61EC,
+            override_type_idx: 0xAB4_6418,
+            transition_frac: 0xAB4_651C,
+            day_patterns_ptr: 0xAB4_6528,
+            day_patterns_count: 0xAB4_6530,
+            weather_sets_ptr: 0xAB4_6538,
+            weather_set_count: 0xAB4_6540,
+            active_cycle_idx: 0xAB4_6548,
+            active_season_idx: 0xAB4_654C,
+        },
+        story_stages: [
+            (0x9817_5B29, 3, 0),
+            (0x47B0_3A5C, 2, 0),
+            (0x35C1_167E, 1, 1),
+            (0x63F7_F2EB, 1, 0),
+            (0x0161_2DBB, 0, 1),
+        ],
     }),
 }];
 
@@ -2005,6 +2255,10 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// (title+0x1DBBD50) or holding the director's phone flags (+0xBEB to
 /// +0xBEE) leaves the camera at the hips; the class
 /// `camFirstPersonOrFreeCam` (factory title+0x3236360) ships no metadata.
+///
+/// Its field of view is not this hook's (issue #490): `larp_hle::fov`
+/// widens it, and the third-person one, where the viewport is made from
+/// the camera frame.
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the
@@ -2022,6 +2276,80 @@ pub struct FirstPerson {
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
+}
+
+/// Dynamic weather progression and seasonal schedule fixes (`apps/larp` `weather.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    pub overtime_persist_patch: Load,
+    pub clear_weather_persist: Function,
+    pub reset_weather_overrides: Function,
+    pub find_weather_in_season: Function,
+    pub handoff_to_dynamic: Function,
+    pub eval_offset_hours: Function,
+    pub get_prev_day_pattern: Function,
+    pub update_dynamic: Function,
+    pub update_overtime: Function,
+    pub weather_clock_save: Function,
+    pub weather_clock_load: Function,
+    pub calls: WeatherCalls,
+    pub globals: WeatherGlobals,
+    pub story_stages: [(u32, u32, u32); 5],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    pub lock_mutex: usize,
+    pub unlock_mutex: usize,
+    pub condition_is_active: usize,
+    pub get_ms_per_game_min: usize,
+    pub eval_dynamic_at_date: usize,
+    pub set_weather_cycle_season: usize,
+    pub clear_forced_weather: usize,
+    pub start_overtime_weather: usize,
+    pub find_segment_end_time: usize,
+    pub find_segment_start_time: usize,
+    pub get_time_scale_for_tod: usize,
+    pub frac_day_to_hms: usize,
+    pub diff_seconds: usize,
+    pub add_seconds: usize,
+    pub add_days: usize,
+    pub epoch_seconds: usize,
+    pub days_since_year: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherGlobals {
+    pub story_cond_slots: usize,
+    pub story_cond_table_ptr: usize,
+    pub script_mutex: usize,
+    pub atmos_preset_mgr_ptr: usize,
+    pub on_mission_flag: usize,
+    pub clock_paused_flag: usize,
+    pub clock: usize,
+    pub frame_dt: usize,
+    pub clock_time_scale: usize,
+    pub day_offset: usize,
+    pub time_offset: usize,
+    pub over_type_idx: usize,
+    pub over_dur_ms: usize,
+    pub over_rem_ms: usize,
+    pub release_dur: usize,
+    pub persist_after_over: usize,
+    pub release_pending: usize,
+    pub hold_until_epoch_sec: usize,
+    pub force_type_idx: usize,
+    pub freeze_weather: usize,
+    pub script_trans_prev: usize,
+    pub script_trans_next: usize,
+    pub override_type_idx: usize,
+    pub transition_frac: usize,
+    pub day_patterns_ptr: usize,
+    pub day_patterns_count: usize,
+    pub weather_sets_ptr: usize,
+    pub weather_set_count: usize,
+    pub active_cycle_idx: usize,
+    pub active_season_idx: usize,
 }
 
 #[cfg(test)]
@@ -2047,5 +2375,51 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn spatial_audio_init_prologue_meets_detour_invariants() {
+        for h in HOOKS {
+            let Some(s) = h.spatial_audio_init else { continue };
+            assert!(
+                (5..=19).contains(&s.init.entry.len()),
+                "detour prologue length must be in 5..=19, got {}",
+                s.init.entry.len()
+            );
+            assert!(
+                s.init.rip_relative.is_empty(),
+                "spatial_audio_init prologue must have no RIP-relative operands"
+            );
+            assert_ne!(s.force_stereo_rva, 0, "force_stereo_rva must be non-zero");
+        }
+        let s = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.spatial_audio_init)
+            .expect("1.0.2.1 spatial_audio_init entry");
+        assert_eq!(s.init.rva, 0x1E7_F580);
+        assert_eq!(
+            s.init.entry,
+            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
+        );
+        assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    #[test]
+    fn weather_hook_table_is_consistent() {
+        let w = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.weather)
+            .expect("the build's weather entry");
+        assert_eq!(w.overtime_persist_patch.old.len(), w.overtime_persist_patch.new.len());
+        assert_eq!(w.overtime_persist_patch.old, &[0x41, 0xB0, 0x01]);
+        assert_eq!(w.overtime_persist_patch.new, &[0x41, 0x88, 0xD8]);
+
+        // CLEAR_WEATHER_TYPE_PERSIST loads force_type_idx at entry+2.
+        let disp = i32::from_le_bytes(w.clear_weather_persist.entry[2..6].try_into().unwrap()) as isize;
+        let target = (w.clear_weather_persist.rva + 6).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.force_type_idx);
+
+        // GetPrevDayPattern loads weather_sets_ptr at entry+5.
+        let disp = i32::from_le_bytes(w.get_prev_day_pattern.entry[5..9].try_into().unwrap()) as isize;
+        let target = (w.get_prev_day_pattern.rva + 9).wrapping_add_signed(disp);
+        assert_eq!(target, w.globals.weather_sets_ptr);
     }
 }

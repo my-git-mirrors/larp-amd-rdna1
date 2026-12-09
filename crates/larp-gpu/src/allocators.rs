@@ -26,11 +26,27 @@ use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: for direct lists, for the copy queue's lists,
+/// and for compute lists when `LARP_ASYNC_COMPUTE=1`
+/// (`crate::queues::compute_type`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+#[allow(dead_code)]
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+/// Allocator/list pool kind for host queue `queue` (`crate::queues::GRAPHICS`
+/// or `crate::queues::COMPUTE`): [`COMPUTE`] when `LARP_ASYNC_COMPUTE=1`,
+/// otherwise [`DIRECT`].
+#[allow(dead_code)]
+pub(crate) fn for_queue(queue: usize) -> usize {
+    if queue == crate::queues::COMPUTE && crate::queues::async_compute() {
+        COMPUTE
+    } else {
+        DIRECT
+    }
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -102,7 +118,7 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -120,20 +136,49 @@ fn free(pooled: Arc<Pooled>) {
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
+}
+
+fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
+    for item in items.drain(..) {
+        consume(item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_preserving_capacity;
+
+    #[test]
+    fn draining_allocators_keeps_the_per_kind_vector_allocation() {
+        let mut allocators = Vec::with_capacity(8);
+        allocators.extend([1, 2, 3]);
+        let allocation = allocators.as_ptr();
+        let capacity = allocators.capacity();
+        let mut released = Vec::new();
+
+        drain_preserving_capacity(&mut allocators, |allocator| released.push(allocator));
+
+        assert_eq!(released, [1, 2, 3]);
+        assert!(allocators.is_empty());
+        assert_eq!(allocators.as_ptr(), allocation);
+        assert_eq!(allocators.capacity(), capacity);
+    }
 }
 
 impl Taken {
     /// The frame moved on (or the thread ends): its allocators take no
     /// more lists, and those with no lease out are reset.
     fn let_go(&mut self) {
-        for pooled in self.by_kind.iter_mut().flat_map(std::mem::take) {
-            let mut state = lock(&pooled);
-            state.taken = false;
-            if state.leases == 0 {
-                drop(state);
-                free(pooled);
-            }
+        for kind in &mut self.by_kind {
+            drain_preserving_capacity(kind, |pooled| {
+                let mut state = lock(&pooled);
+                state.taken = false;
+                if state.leases == 0 {
+                    drop(state);
+                    free(pooled);
+                }
+            });
         }
     }
 }
@@ -145,7 +190,16 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const {
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] })
+    };
+}
+
+/// Releases any command allocators currently held in this thread's `TAKEN`
+/// slot so they can be reset and returned to `FREE` while a background
+/// recorder thread sleeps.
+pub(crate) fn release_thread_allocators() {
+    let _ = TAKEN.try_with(|taken| taken.borrow_mut().let_go());
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -211,7 +265,12 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            let label = match kind {
+                COPY => "copy command allocator",
+                COMPUTE => "compute command allocator",
+                _ => "command allocator",
+            };
+            crate::made::at(label, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
@@ -263,16 +322,15 @@ pub(crate) fn skipped() {
     COUNTS[SKIPPED].fetch_add(1, Relaxed);
 }
 
-/// Since the last report (diagnostics): host lists sent that hold no work
-/// by `crate::host::HostList::untouched` (no draw, dispatch, copy, clear,
-/// texture state or bottom-of-pipe write; barriers on no texture and state
-/// alone do not count).
+/// Since the last report (diagnostics): untouched host lists skipped without
+/// submission (`crate::host::HostList::untouched`: no draw, dispatch, copy,
+/// clear, texture state, barrier, or bottom-of-pipe write).
 #[cfg(feature = "diagnostics")]
 static UNTOUCHED: AtomicU64 = AtomicU64::new(0);
 
-/// A host list with no work by that measure was sent (diagnostics).
+/// An untouched host list with no work was skipped without submission (diagnostics).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn sent_untouched() {
+pub(crate) fn skipped_untouched() {
     UNTOUCHED.fetch_add(1, Relaxed);
 }
 
@@ -283,7 +341,7 @@ pub(crate) fn log(frames: f64) {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
-        "; host lists sent that hold no work (no draw, dispatch, copy, clear, texture state or bottom-of-pipe write) {:.1}",
+        "; host lists skipped as untouched (no work or barriers) {:.1}",
         UNTOUCHED.swap(0, Relaxed) as f64 / frames
     );
     #[cfg(not(feature = "diagnostics"))]

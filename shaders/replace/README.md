@@ -13,6 +13,18 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
+## Descriptor heap layouts
+
+Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build
+writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-slot DXIL to its
+`heap-2097152/` subdirectory. The loader selects the variant using the active heap size and shares the
+base file's binding declarations with the wide variant. If any installed replacement lacks a usable
+wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
+the entire `target/shader-replace/` tree, including the subdirectory and the binding declarations.
+
+Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
+the descriptor heap layout.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
@@ -271,6 +283,11 @@ dxc with the build script's flags (validated, so the container's digest is set, 
 reflection stripped). A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
+
+Replacements that include `view_heap_layout.hlsli` are compiled for both the 1,000,000-slot and
+2,097,152-slot view heaps. Copy the full built `shader-replace` directory alongside the executable,
+including the `heap-2097152` subdirectory. On a wide heap, seven portable lighting replacements use
+their translated shaders until a matching wide build is available.
 
 ## What the log says
 

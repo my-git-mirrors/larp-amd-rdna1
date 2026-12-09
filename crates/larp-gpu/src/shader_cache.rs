@@ -12,54 +12,25 @@
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
-//!
-//! The translator part of the key ([`build`]) is its epoch and revisions
-//! where the check tool verified them for this build and this host's
-//! settings (`larp_shader::emit::key`, `shader_manifest`), else its
-//! sources ([`keyed_by`]); with the revisions some kept translations are
-//! made again and compared ([`spot_check`]).
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::key::Manifest;
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
-/// The cache's folder: where the stale mark goes ([`stale_mark`]).
-static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
 /// Keeps translated shaders in `dir` from now on.
-/// Where the pixel programs device removals were seen at are kept, beside the translations
-/// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
-const LEARNED_FILE: &str = "no-live-quads-learned.txt";
-static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
-
 pub fn use_shader_cache(dir: PathBuf) {
-    let learned_path = dir.join(LEARNED_FILE);
-    let learned: Vec<u64> = std::fs::read_to_string(&learned_path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok().filter(|_| l.trim().len() == 16))
-        .collect();
-    if !learned.is_empty() {
-        tracing::info!(
-            programs = %learned.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(","),
-            "shader translation: pixel programs an earlier run removed the device at leave at the kill (AMD, {LEARNED_FILE})"
-        );
-    }
-    larp_shader::emit::set_learned_no_live_quads(learned);
-    let _ = LEARNED_PATH.set(learned_path);
-    match Cache::open(dir.clone()) {
+    match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
-            let _ = DIR.set(dir);
         }
         Err(e) => tracing::warn!(error = %e, "shader cache: cannot be opened, every shader is translated afresh"),
     }
@@ -70,132 +41,12 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// The translation settings this host runs with, as both keys take them
-/// ([`build`]): the package version, the loop limit, the view heap's null
-/// slot and the end of the title's slots there (the caller probes them
-/// first), the wave forms, the BVH fences, the heap index forms, the
-/// programs marked non-uniform, every `LARP_` switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes.
-fn host_values(hash: &mut blake3::Hasher) {
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    // So are the view heap's null slot (it differs by host GPU) and the
-    // null slot that ends the title's slots there (it follows from the
-    // host's own regions, `descriptor/host.rs`): a translation cached
-    // with another clamp must not be served.
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    // And whether the host runs waves of 32 (wave64 programs are made
-    // for them then), AMD BVH atomic fences, heap-first-lane, hardware
-    // barycentrics, or hardware ray tracing.
-    hash.update(&[
-        u8::from(larp_shader::emit::host_uses_wave32()),
-        u8::from(larp_shader::emit::bvh_fences_enabled()),
-        u8::from(larp_shader::emit::heap_first_lane()),
-        u8::from(larp_shader::emit::host_barycentrics_supported()),
-        u8::from(larp_shader::emit::host_raytracing_supported()),
-    ]);
-    // And the widest waves the host runs: a host of 64-lane waves retries
-    // with the 32-lane forms what does not translate for 64.
-    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-    // And the programs whose heap indices are marked non-uniform: their default list
-    // depends on the host (RDNA 2), not only on LARP_HEAP_NONUNIFORM.
-    for program in larp_shader::emit::heap_nonuniform_programs() {
-        hash.update(&program.to_le_bytes());
-    }
-    // So are the switches a translation reads: without them here a
-    // run with a translator switch set is served the translations an
-    // earlier run of the same executable cached with the switch unset.
-    for name in larp_shader::SWITCHES {
-        hash.update(name.as_bytes());
-        hash.update(b"=");
-        if let Some(value) = std::env::var_os(name) {
-            hash.update(value.as_encoded_bytes());
-        }
-        hash.update(&[0]);
-    }
-    // And which clean-up passes ran over the translated code.
-    // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default included
-    // (the host device is made by now): nothing when it takes no program, so the keys of
-    // other hosts stay as they were. The learned list is keyed per program (`cached`).
-    if let Some(value) = larp_shader::emit::no_live_quads_key() {
-        hash.update(b"LARP_NO_LIVE_QUADS=");
-        hash.update(value.as_bytes());
-        hash.update(&[0]);
-    }
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-}
-
-/// The digest (hex) of this host's translation settings ([`host_values`]):
-/// a profile of the check tool with the same verified the translator's
-/// epoch and revisions for them (`larp_shader::emit::key`).
-pub(crate) fn host_signature() -> String {
-    let mut hash = blake3::Hasher::new();
-    host_values(&mut hash);
-    hash.finalize().to_hex().to_string()
-}
-
-/// What the key stands for the translator's code by ([`build`]).
-#[derive(Debug, PartialEq, Eq)]
-enum Keyed {
-    /// The epoch and the revisions in effect (`larp_shader::emit::key`),
-    /// verified by the check tool for the profile named.
-    Revisions { profile: String },
-    /// The translator's sources and this file's code, and why not by the
-    /// revisions.
-    Sources { why: &'static str },
-}
-
-/// Whether the key may stand for the translator's code by its epoch and
-/// revisions: only where the manifest `m` is for these very sources
-/// (`sources`, `cache_source`), names this host's settings (`signature`)
-/// among its profiles with this build's `revisions` there, and no kept
-/// translation was found to differ from this translator's (`stale`).
-/// Anywhere else by the sources, as before the manifest: a change the check
-/// tool did not verify translates everything again, never serves an old
-/// translation.
-fn keyed_by(m: &Manifest, sources: &str, cache_source: &str, signature: &str, revisions: &str, stale: bool) -> Keyed {
-    if m.sources != sources {
-        return Keyed::Sources { why: "the manifest is for other sources (the check tool did not verify this build)" };
-    }
-    if m.cache_source != cache_source {
-        return Keyed::Sources { why: "the manifest is for another shader_cache.rs (the entries' encoding)" };
-    }
-    let Some(profile) = m.profiles.iter().find(|p| p.signature == signature) else {
-        return Keyed::Sources { why: "this host's translation settings are none of the manifest's profiles" };
-    };
-    if profile.revisions != revisions {
-        return Keyed::Sources { why: "the manifest's revisions for these settings are not this build's" };
-    }
-    if stale {
-        return Keyed::Sources { why: "a kept translation differed from this translator's (the stale mark in the cache)" };
-    }
-    Keyed::Revisions { profile: profile.name.clone() }
-}
-
-/// Whether the key stands for the translator's code by its revisions
-/// ([`build`]): kept translations are then checked now and then
-/// ([`spot_check`]).
-static BY_REVISIONS: AtomicBool = AtomicBool::new(false);
-
-/// The mark a kept translation that differed from this translator's
-/// leaves for the key by revisions `key` ([`spot_check`]): with it the next
-/// start keys on the sources ([`keyed_by`]).
-fn stale_mark(key: &[u8; 32]) -> Option<PathBuf> {
-    let hex = blake3::Hash::from_bytes(*key).to_hex();
-    Some(DIR.get()?.join(format!("stale-translations-{}.txt", &hex[..16])))
-}
-
-/// The key by revisions ([`build`]), for the stale mark.
-static REVISIONS_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-
-/// What identifies this translator: the translation settings it runs with
-/// ([`host_values`]) and either its epoch and revisions, verified by the
-/// check tool for these settings, or its sources (`larp_shader::SOURCES`,
-/// their code without comments, doc comments and tests: the rules by hash
-/// are not among them, each program's key takes its own, [`cached`]) with
-/// this file's code likewise (the entries' encoding,
-/// `LARP_SHADER_CACHE_SOURCE` from `build.rs`): [`keyed_by`].
+/// What identifies this translator: the BLAKE3 of its sources
+/// (`larp_shader::sources`: the rules by hash are not among them, each
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// end of the title's slots there, the clean-up passes, and every
+/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -206,170 +57,41 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let mut hash = blake3::Hasher::new();
+        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+            hash.update(&(source.len() as u64).to_le_bytes());
+            hash.update(source.as_bytes());
+        }
+        hash.update(&limit.to_le_bytes());
+        // So are the view heap's null slot (it differs by host GPU) and the
+        // null slot that ends the title's slots there (it follows from the
+        // host's own regions, `descriptor/host.rs`): a translation cached
+        // with another clamp must not be served.
         crate::descriptor::host::probe_view_limit();
-        let revisions = larp_shader::emit::key::revisions_digest();
-        let by_revisions = {
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"translator by revisions\0");
-            hash.update(revisions.as_bytes());
-            host_values(&mut hash);
-            *hash.finalize().as_bytes()
-        };
-        let by_sources = {
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"translator by sources\0");
-            for source in [larp_shader::SOURCES, env!("LARP_SHADER_CACHE_SOURCE")] {
-                hash.update(&(source.len() as u64).to_le_bytes());
-                hash.update(source.as_bytes());
+        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        // And whether the host runs waves of 32 (wave64 programs are made
+        // for them then): known once the host is made, as it is now.
+        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+        // And whether the host is NVIDIA's, whose graphics stages read user
+        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // So are the switches a translation reads: without them here a
+        // run with a translator switch set is served the translations an
+        // earlier run of the same executable cached with the switch unset.
+        for name in larp_shader::SWITCHES {
+            hash.update(name.as_bytes());
+            hash.update(b"=");
+            if let Some(value) = std::env::var_os(name) {
+                hash.update(value.as_encoded_bytes());
             }
-            host_values(&mut hash);
-            *hash.finalize().as_bytes()
-        };
-        let _ = REVISIONS_KEY.set(by_revisions);
-        let stale = stale_mark(&by_revisions).is_some_and(|p| p.exists());
-        let keyed = keyed_by(
-            larp_shader::emit::key::manifest(),
-            larp_shader::SOURCES,
-            env!("LARP_SHADER_CACHE_SOURCE"),
-            &host_signature(),
-            &revisions,
-            stale,
-        );
-        match keyed {
-            Keyed::Revisions { profile } => {
-                BY_REVISIONS.store(true, Ordering::Relaxed);
-                tracing::info!(
-                    profile,
-                    epoch = larp_shader::emit::key::EPOCH,
-                    revisions = ?larp_shader::emit::key::active(),
-                    "shader cache: keyed by the translator's epoch and revisions, which the check tool verified for \
-                     these settings: a change to its code translates again only where it changes what is made"
-                );
-                by_revisions
-            }
-            Keyed::Sources { why } => {
-                tracing::info!(
-                    why,
-                    "shader cache: keyed by the translator's sources: a change to its code translates every shader again"
-                );
-                by_sources
-            }
+            hash.update(&[0]);
         }
+        // And which clean-up passes ran over the translated code.
+        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        *hash.finalize().as_bytes()
     })
-}
-
-/// Adds the pixel programs of the commands lists stopped at in a device removal
-/// (`host::in_flight`) to the learned list, for the next start; says which are new. Only
-/// on AMD, where the safer form is what helps (0x887A0006 on entering the world).
-pub(crate) fn learn_from_removal(programs: &[u64]) {
-    if programs.is_empty() || !larp_shader::emit::host_is_amd_now() {
-        return;
-    }
-    let Some(path) = LEARNED_PATH.get() else { return };
-    let known: Vec<u64> = std::fs::read_to_string(path)
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
-        .collect();
-    let mut new = Vec::new();
-    for &h in programs {
-        if !known.contains(&h) && !new.contains(&h) {
-            new.push(h);
-        }
-    }
-    if new.is_empty() {
-        return;
-    }
-    let text: String = new.iter().map(|h| format!("{h:016x}
-")).collect();
-    let written = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
-    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
-    match written {
-        Ok(()) => tracing::error!(
-            programs = %names,
-            "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
-        ),
-        Err(e) => tracing::warn!(programs = %names, "device removal: the pixel programs could not be noted: {e}"),
-    }
-}
-
-
-
-/// Kept translations checked against this translator in a run ([`spot_check`]).
-const SPOT_CHECKS: u64 = 16;
-
-/// Whether the cache's `hit`-th hit (from 1) is one to check: the 10th,
-/// then every 1,000th, up to [`SPOT_CHECKS`].
-fn spot_check_due(hit: u64) -> bool {
-    hit >= 10 && (hit - 10) % 1000 == 0 && (hit - 10) / 1000 < SPOT_CHECKS
-}
-
-/// A kept translation to check: which converter made it, its container,
-/// and the entry as it was read.
-struct SpotCheck {
-    id: &'static str,
-    container: Vec<u8>,
-    kept: Vec<u8>,
-}
-
-/// With the key by revisions ([`build`]), now and then a kept translation
-/// ([`spot_check_due`]) is made again on a thread of its own at the lowest
-/// priority and compared with the entry. One that differs means the check
-/// tool's verification missed what this host makes: a warning, and the
-/// stale mark ([`stale_mark`]), with which the next start keys on the
-/// sources and translates every shader again. The run goes on with what it
-/// has (an old translation was served already).
-fn spot_check(id: &'static str, container: &[u8], kept: &[u8]) {
-    static QUEUE: Mutex<Option<std::sync::mpsc::Sender<SpotCheck>>> = Mutex::new(None);
-    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if queue.is_none() {
-        let (send, receive) = std::sync::mpsc::channel::<SpotCheck>();
-        let spawned = std::thread::Builder::new().name("larp-shader-check".into()).spawn(move || {
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_LOWEST};
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-            }
-            let [mut checked, mut differing] = [0u64; 2];
-            for job in receive {
-                let made = match job.id {
-                    "shader-quad-mask.dxil" => larp_shader::emit::translate_quad_masked(&job.container),
-                    _ => larp_shader::emit::translate(&job.container),
-                };
-                checked += 1;
-                if made.map(|s| encode(&s)).ok().as_deref() != Some(&job.kept[..]) {
-                    differing += 1;
-                    let program = blake3::hash(&job.container).to_hex();
-                    tracing::warn!(
-                        program = &program[..16],
-                        entry = job.id,
-                        "shader cache: a kept translation differs from this translator's; the next start keys on the \
-                         sources and translates every shader again"
-                    );
-                    if let Some(mark) = REVISIONS_KEY.get().and_then(stale_mark) {
-                        let _ = std::fs::write(&mark, format!("program {} entry {}\n", &program[..16], job.id));
-                    }
-                }
-                if checked == SPOT_CHECKS {
-                    tracing::info!(checked, differing, "shader cache: kept translations checked against this translator");
-                }
-            }
-        });
-        match spawned {
-            Ok(_) => *queue = Some(send),
-            Err(e) => {
-                tracing::warn!(error = %e, "shader cache: no thread to check kept translations");
-                return;
-            }
-        }
-    }
-    if let Some(send) = queue.as_ref() {
-        let _ = send.send(SpotCheck { id, container: container.to_vec(), kept: kept.to_vec() });
-    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -385,21 +107,6 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
-}
-
-/// The mesh-as-compute + passthrough VS fallback translation of a mesh
-/// program (`larp_shader::emit::translate_mesh_as_compute`), cached on disk.
-pub(crate) fn host_mesh_fallback(container: &[u8]) -> Result<larp_shader::emit::MeshFallback, String> {
-    match CACHE.get() {
-        Some(cache) => cached_mesh_fallback(
-            cache,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            &larp_shader::emit::rules_for(container),
-            container,
-        ),
-        None => larp_shader::emit::translate_mesh_as_compute(container).map_err(|e| e.to_string()),
-    }
 }
 
 fn translation(
@@ -450,7 +157,7 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
 
 /// The key's bytes before the container: the build, the host wave mode, the
 /// diagnostics mark and the rules.
-const KEYED: usize = 32 + 1 + 1 + 32 + 1;
+const KEYED: usize = 32 + 1 + 1 + 32;
 
 /// `diagnostics`: whether this build's translation of the container is one a
 /// build without the diagnostics feature does not make
@@ -468,10 +175,7 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    // And whether a device removal on this PC put the program on the learned list: keyed per
-    // program, so a program learned later costs its own translation, not every one's.
-    let learned = larp_shader::emit::learned_takes(container);
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
@@ -482,17 +186,17 @@ fn cached(
         let path = cache
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let bytes = {
+        let read = {
             let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok()
+            std::fs::read(&path).ok().and_then(|b| decode(&b))
         };
-        if let Some(shader) = bytes.as_deref().and_then(decode) {
-            let ran = converter.ran.load(Ordering::Relaxed);
-            let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };
-            let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-            if !ran && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
-                spot_check(id, container, bytes.as_deref().unwrap_or_default());
-            }
+        if let Some(shader) = read {
+            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+                (&MISSES, "translated and cached")
+            } else {
+                (&HITS, "from the cache")
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
             return Ok(shader);
         }
@@ -501,166 +205,6 @@ fn cached(
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
     (converter.translate)(container)
-}
-
-struct TranslateMeshFallback {
-    ran: AtomicBool,
-}
-
-impl Converter for TranslateMeshFallback {
-    fn id(&self) -> &'static str {
-        "mesh-fallback.dxil"
-    }
-    fn version(&self) -> u32 {
-        2
-    }
-    fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
-        self.ran.store(true, Ordering::Relaxed);
-        let fb = larp_shader::emit::translate_mesh_as_compute(&input[KEYED..])
-            .map_err(|e| anyhow::Error::msg(e.to_string()))?;
-        let _zone = larp_tracy::zone!("shader cache: encode mesh fallback");
-        Ok(encode_mesh_fallback(&fb))
-    }
-}
-
-fn cached_mesh_fallback(
-    cache: &Cache,
-    build: &[u8; 32],
-    wave32: bool,
-    rules: &[u8; 32],
-    container: &[u8],
-) -> Result<larp_shader::emit::MeshFallback, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[0u8], &rules[..], &[0u8], container].concat();
-    assert_eq!(input.len(), KEYED + container.len());
-    let converter = TranslateMeshFallback { ran: AtomicBool::new(false) };
-    for _ in 0..2 {
-        let path = cache.get_or_convert(&converter, &input).map_err(|e| format!("{e:#}"))?;
-        let read = std::fs::read(&path).ok().and_then(|b| decode_mesh_fallback(&b));
-        if let Some(fb) = read {
-            let counter = if converter.ran.load(Ordering::Relaxed) { &MISSES } else { &HITS };
-            counter.fetch_add(1, Ordering::Relaxed);
-            return Ok(fb);
-        }
-        let _ = std::fs::remove_file(&path);
-    }
-    MISSES.fetch_add(1, Ordering::Relaxed);
-    larp_shader::emit::translate_mesh_as_compute(container).map_err(|e| e.to_string())
-}
-
-const MESH_FB_MAGIC: &[u8; 4] = b"MFB2";
-
-fn encode_sig_elements(out: &mut Vec<u8>, els: &[larp_shader::emit::MeshSigElement]) {
-    out.extend((els.len() as u32).to_le_bytes());
-    for e in els {
-        let nb = e.name.as_bytes();
-        out.extend((nb.len() as u32).to_le_bytes());
-        out.extend(nb);
-        out.extend(e.index.to_le_bytes());
-        out.push(e.kind);
-        out.push(e.comp);
-        out.push(e.interp);
-        out.extend(e.row.unwrap_or(u32::MAX).to_le_bytes());
-        out.push(e.col);
-        out.push(e.cols);
-        out.push(e.usage);
-        out.push(u8::from(e.half));
-    }
-}
-
-fn decode_sig_elements(bytes: &[u8], at: &mut usize) -> Option<Vec<larp_shader::emit::MeshSigElement>> {
-    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
-        let s = bytes.get(*at..*at + n)?;
-        *at += n;
-        Some(s)
-    };
-    let u32_r = |at: &mut usize| -> Option<u32> {
-        Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?))
-    };
-    let u8_r = |at: &mut usize| -> Option<u8> { Some(take(at, 1)?[0]) };
-    let count = u32_r(at)? as usize;
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        let nlen = u32_r(at)? as usize;
-        let name = std::str::from_utf8(take(at, nlen)?).ok()?.to_owned();
-        let index = u32_r(at)?;
-        let kind = u8_r(at)?;
-        let comp = u8_r(at)?;
-        let interp = u8_r(at)?;
-        let raw_row = u32_r(at)?;
-        let row = (raw_row != u32::MAX).then_some(raw_row);
-        let col = u8_r(at)?;
-        let cols = u8_r(at)?;
-        let usage = u8_r(at)?;
-        let half = u8_r(at)? != 0;
-        out.push(larp_shader::emit::MeshSigElement {
-            name,
-            index,
-            kind,
-            comp,
-            interp,
-            row,
-            col,
-            cols,
-            usage,
-            half,
-        });
-    }
-    Some(out)
-}
-
-fn encode_mesh_fallback(fb: &larp_shader::emit::MeshFallback) -> Vec<u8> {
-    let compute = encode(&fb.compute);
-    let vertex = encode(&fb.vertex);
-    let mut out = Vec::with_capacity(4 + 1 + 20 + 8 + compute.len() + vertex.len() + 256);
-    out.extend(MESH_FB_MAGIC);
-    out.push(u8::from(fb.expanded));
-    out.extend(fb.layout.threads.to_le_bytes());
-    out.extend(fb.layout.max_vertices.to_le_bytes());
-    out.extend(fb.layout.max_primitives.to_le_bytes());
-    out.extend(fb.layout.vertex_dwords.to_le_bytes());
-    out.extend(fb.layout.primitive_dwords.to_le_bytes());
-    out.extend((compute.len() as u32).to_le_bytes());
-    out.extend(&compute);
-    out.extend((vertex.len() as u32).to_le_bytes());
-    out.extend(&vertex);
-    encode_sig_elements(&mut out, &fb.vertex_outputs);
-    encode_sig_elements(&mut out, &fb.prim_outputs);
-    out
-}
-
-fn decode_mesh_fallback(bytes: &[u8]) -> Option<larp_shader::emit::MeshFallback> {
-    if bytes.get(..4)? != MESH_FB_MAGIC {
-        return None;
-    }
-    let mut at = 4usize;
-    let take = |at: &mut usize, n: usize| -> Option<&[u8]> {
-        let s = bytes.get(*at..*at + n)?;
-        *at += n;
-        Some(s)
-    };
-    let expanded = take(&mut at, 1)?[0] != 0;
-    let u = |at: &mut usize| -> Option<u32> { Some(u32::from_le_bytes(take(at, 4)?.try_into().ok()?)) };
-    let layout = larp_shader::emit::MeshLayout {
-        threads: u(&mut at)?,
-        max_vertices: u(&mut at)?,
-        max_primitives: u(&mut at)?,
-        vertex_dwords: u(&mut at)?,
-        primitive_dwords: u(&mut at)?,
-    };
-    let clen = u(&mut at)? as usize;
-    let compute = decode(take(&mut at, clen)?)?;
-    let vlen = u(&mut at)? as usize;
-    let vertex = decode(take(&mut at, vlen)?)?;
-    let vertex_outputs = decode_sig_elements(bytes, &mut at)?;
-    let prim_outputs = decode_sig_elements(bytes, &mut at)?;
-    (at == bytes.len()).then_some(larp_shader::emit::MeshFallback {
-        compute,
-        vertex,
-        expanded,
-        layout,
-        vertex_outputs,
-        prim_outputs,
-    })
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -697,13 +241,6 @@ fn root_type(code: u32) -> RootType {
         5 => RootType::SamplerHeap,
         x => RootType::Other(x - 6),
     }
-}
-
-/// [`encode`], for the check tool (`shader_manifest`): what it compares is
-/// what the cache keeps.
-#[cfg(test)]
-pub(crate) fn encode_for_check(s: &HostShader) -> Vec<u8> {
-    encode(s)
 }
 
 /// Little-endian words and length-prefixed lists.
@@ -885,47 +422,120 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use larp_shader::emit::key::Profile;
+#[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
+mod page_boundary;
 
-    fn manifest() -> Manifest {
-        Manifest {
-            sources: "src".into(),
-            cache_source: "cache".into(),
-            corpus: "corpus 1".into(),
-            profiles: vec![Profile {
-                name: "amd-wave64".into(),
-                signature: "sig".into(),
-                revisions: "rev".into(),
-                outputs: "out".into(),
-            }],
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 with shader model 6.6"]
+fn page_boundary_shader_cache_replays_dispatch() {
+    use larp_shader::emit::{self, host::Host};
+
+    let host = Host::new().expect("D3D12 host");
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("create empty shader cache");
+    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
+        let build = build();
+        cached(
+            cache,
+            "shader.dxil",
+            build,
+            emit::host_uses_wave32(),
+            emit::differs_by_diagnostics(container),
+            &emit::rules_for(container),
+            container,
+            translate,
+        )
+        .expect("load shader translation")
+    };
+
+    let before = counts();
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
+    });
+    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
+
+    let cache = Cache::open(&dir).expect("reopen populated shader cache");
+    page_boundary::resident_boundary_load(&host, |container| {
+        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
+    });
+    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
+    std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
         }
-    }
+    };
 
-    #[test]
-    fn keyed_by_revisions_only_where_the_manifest_verified_these_sources_and_settings() {
-        let m = manifest();
-        assert_eq!(keyed_by(&m, "src", "cache", "sig", "rev", false), Keyed::Revisions { profile: "amd-wave64".into() });
-        // Anything else keys on the sources.
-        for (sources, cache, sig, rev, stale) in [
-            ("other", "cache", "sig", "rev", false),
-            ("src", "other", "sig", "rev", false),
-            ("src", "cache", "other", "rev", false),
-            ("src", "cache", "sig", "other", false),
-            ("src", "cache", "sig", "rev", true),
-        ] {
-            assert!(matches!(keyed_by(&m, sources, cache, sig, rev, stale), Keyed::Sources { .. }), "{sources} {cache} {sig} {rev} {stale}");
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
         }
-        // An empty manifest verifies nothing.
-        assert!(matches!(keyed_by(&Manifest::default(), "", "", "sig", "rev", false), Keyed::Sources { .. }));
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
     }
 
-    #[test]
-    fn spot_checks_are_the_10th_hit_then_every_1000th_up_to_16() {
-        let due: Vec<u64> = (1..40_000).filter(|&n| spot_check_due(n)).collect();
-        assert_eq!(due.len() as u64, SPOT_CHECKS);
-        assert_eq!(due[..3], [10, 1010, 2010]);
-        assert_eq!(*due.last().unwrap(), 15_010);
-    }
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }

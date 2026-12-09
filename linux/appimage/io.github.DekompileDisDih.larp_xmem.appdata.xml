@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.DekompileDisDih.larp_xmem</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>larp-xmem</name>
+  <summary>Configure and launch larp-xmem on Linux</summary>
+  <description>
+    <p>Configure display, graphics, frame generation and runtime settings for larp-xmem, then launch through Proton.</p>
+    <p>The launcher includes setup tools and live output for diagnosing launch issues.</p>
+  </description>
+  <launchable type="desktop-id">io.github.DekompileDisDih.larp_xmem.desktop</launchable>
+  <url type="homepage">https://github.com/DekompileDisDih/larp-xmem</url>
+  <url type="bugtracker">https://github.com/DekompileDisDih/larp-xmem/issues</url>
+  <developer_name>larp-xmem contributors</developer_name>
+</component>

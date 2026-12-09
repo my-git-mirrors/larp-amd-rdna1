@@ -20,8 +20,6 @@ pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
-mod ambient;
-mod amdgen;
 mod askwhy;
 mod texheap;
 mod barriers;
@@ -33,7 +31,9 @@ mod sparse;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;
+mod ownedslab;
 pub mod heapfeed;
+mod heapscatter;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -52,13 +52,19 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
+mod mip_bias;
+pub mod slfg;
+pub mod xefg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
-mod xefg;
+pub(crate) mod fsrfg_sc;
+mod mvfg;
 pub mod capture;
 pub mod console;
-pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -66,10 +72,15 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -81,13 +92,14 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+pub mod nvapi;
 mod indirect;
-mod mesh_indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
 pub mod overlay;
+mod output_mode;
 pub mod pipeline;
 mod primitive;
 pub mod query;
@@ -95,14 +107,13 @@ pub mod queue;
 mod queues;
 pub mod reflex;
 pub mod regions;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
 pub mod shader_cache;
-#[cfg(test)]
-mod shader_manifest;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -119,6 +130,7 @@ pub mod texevents;
 mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
+mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
@@ -132,7 +144,11 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_wine, set_borderless,
+};
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -200,3 +216,17 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+#[cfg(windows)]
+pub fn host_is_uma() -> bool {
+    host::is_uma_if_ready()
+}
+
+#[cfg(not(windows))]
+pub fn host_is_uma() -> bool {
+    false
+}
+
+pub mod hud_layout;
+mod hud_plane;
+mod world_marker;
