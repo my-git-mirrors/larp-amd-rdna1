@@ -44,6 +44,19 @@ AMD RDNA 1 (GFX10.1 / Navi 10/12/14) lacks three D3D12 hardware features that Xb
 
 ---
 
+## Tested on
+
+| Component | Details |
+|---|---|
+| **CPU** | AMD Ryzen 9 5900X (12-Core) |
+| **GPU** | AMD Radeon RX 5700 XT (RDNA 1 / Navi 10, 8 GB VRAM) |
+| **RAM** | 32 GB |
+| **OS** | CachyOS Linux (`7.3.8-1-cachyos`) |
+| **Driver / Runtime** | Mesa `26.3.1` (`RADV NAVI10`), Wine / Proton + VKD3D-Proton |
+| **Tested presets** | Xbox Series S mode — `1920x1080` (FSR 3.1.6 Native) & `2560x1440` (FSR 3.1.6 Quality) |
+
+---
+
 ## Troubleshooting
 
 | Symptom | What to do |
