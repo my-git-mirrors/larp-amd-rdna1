@@ -1,4 +1,4 @@
-# Branch version manifest for larp-amd-rdna1 (parsed by .github/workflows/release.yml)
+# Branch version manifest for larp-amd-rdna1
 # Artifact format: <fork.name>_v<fork.version>_<fork.channel>_<merged...>_<base.name><base.version>_<short_sha>.zip
 
 [fork]
