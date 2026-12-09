@@ -1,0 +1,19 @@
+# Branch version manifest for larp-amd-rdna1 (parsed by .github/workflows/release.yml)
+# Artifact format: <fork.name>_v<fork.version>_<fork.channel>_<merged...>_<base.name><base.version>_<short_sha>.zip
+
+[fork]
+name = "larp-amd-rdna1"
+version = "0.2.0"
+channel = "rt-off-xmem"
+
+[base]
+name = "larp"
+repo = "larpcity/larp"
+version = "1.3.0"
+commit = "437167f"
+
+[[merged]]
+name = "xmem"
+repo = "DekompileDisDih/larp-xmem"
+version = "1.6.1"
+commit = "7312db6"
