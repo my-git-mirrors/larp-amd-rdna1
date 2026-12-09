@@ -8,7 +8,7 @@
 
 ## Branches
 
-- **`rt-off`** (default): RDNA 1 no-RT mode (**Mode A**) — hardware-free mesh shader emulation, `SV_Barycentrics` fallbacks, miss-only shadow-ray replacements, and screen-space + asymmetric room-memory GI/reflection/haze stand-in.
+- **`rt-off`** (default): RDNA 1 no-RT mode — hardware-free mesh shader emulation, `SV_Barycentrics` fallbacks, miss-only shadow-ray replacements, and screen-space + asymmetric room-memory GI/reflection/haze stand-in.
 
 ---
 

@@ -1,0 +1,114 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - "**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Locate DXC (DirectX Shader Compiler)
+        shell: pwsh
+        run: |
+          $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
+          $dxc = Get-ChildItem -Path $kits -Filter "dxc.exe" -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "\\x64\\dxc\.exe$" } |
+            Sort-Object FullName |
+            Select-Object -Last 1 -ExpandProperty FullName
+          if (-not $dxc) {
+            $cmd = Get-Command dxc.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $dxc = $cmd.Source }
+          }
+          if (-not $dxc) {
+            throw "dxc.exe not found in Windows Kits or PATH"
+          }
+          Write-Host "Using DXC: $dxc"
+          & $dxc --version 2>$null
+          $global:LASTEXITCODE = 0
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Compute release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $branch = $env:GITHUB_REF_NAME -replace '[^a-zA-Z0-9._-]', '-'
+          $sha = git rev-parse --short HEAD
+          $date = Get-Date -Format "yyyy.MM.dd"
+          $version = "$branch-$sha"
+          $tag = "build-$branch-$sha"
+          $zip = "larp-amd-rdna1-$branch-$sha.zip"
+          $subject = git log -1 --pretty=%s
+          "branch=$branch" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "date=$date" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "subject=$subject" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "LARP_RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Run shader unit tests
+        shell: pwsh
+        run: cargo test -p larp-shader --lib
+
+      - name: Build release larp.exe
+        shell: pwsh
+        run: cargo build --release --target x86_64-pc-windows-msvc -p larp
+
+      - name: Package release zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "larp-stage"
+          $binDir = Join-Path $stage "bin"
+          $replaceDir = Join-Path $binDir "shader-replace"
+          New-Item -ItemType Directory -Force -Path $replaceDir | Out-Null
+
+          Copy-Item "target\x86_64-pc-windows-msvc\release\larp.exe" -Destination $binDir
+          Copy-Item "target\shader-replace\*" -Destination $replaceDir -Recurse
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE" -Destination $stage
+
+          $zipPath = Join-Path (Get-Location) "${{ steps.meta.outputs.zip }}"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item $zipPath | Format-List Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: "larp-amd-rdna1 ${{ steps.meta.outputs.date }} (${{ steps.meta.outputs.version }})"
+          make_latest: true
+          files: ${{ steps.meta.outputs.zip }}
+          body: |
+            Automated build of **larp-amd-rdna1** from branch `${{ steps.meta.outputs.branch }}` (`${{ steps.meta.outputs.sha }}`).
+
+            **Latest commit:** ${{ steps.meta.outputs.subject }}
+
+            ### Contents
+            - `bin/larp.exe`
+            - `bin/shader-replace/` (compiled replacement shaders matching this build)
+            - `README.md`, `CHANGELOG.md`, `LICENSE`
