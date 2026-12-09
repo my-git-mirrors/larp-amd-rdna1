@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 
 from system_certificates import create_ssl_context
 
-API = "https://api.github.com/repos/DekompileDisDih/larp-xmem/releases?per_page=100"
+API = "https://pub-e53b1afebf6c46948f7435d80969812f.r2.dev/releases/releases.json"
 ASSET = "LarpXmem-x86_64.AppImage"
 
 
