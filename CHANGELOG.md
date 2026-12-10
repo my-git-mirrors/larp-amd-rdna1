@@ -7,6 +7,7 @@ All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed i
 
 ## [v0.3.0] – 2026-12-10 (`rt-off`)
 
+- `d8e61fa` (2026-12-10) Require doc checks in AGENTS.md and update README, CHANGES, and CHANGELOG for v0.3.0
 - `cce641e` (2026-12-10) Bump version.toml to v0.3.0
 - `fd0cb32` (2026-12-10) Add AGENTS.md and port jaxe VRAM/residency/RAM/DoF/awake optimizations (GPL-3.0)
 - `8280d31` (2026-12-10) Update main README on rt-off with all three branches and release naming

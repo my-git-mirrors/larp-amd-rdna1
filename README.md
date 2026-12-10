@@ -44,9 +44,10 @@ AMD RDNA 1 (GFX10.1 / Navi 10/12/14) lacks three D3D12 hardware features that Xb
    - Embedded `-DLARP_NO_RT=1` miss-only variants of the 5 `CS_TraceShadowRays_*` replacement shaders (both 1M and 2M descriptor-heap variants on `rt-off-xmem` & `rt-off-freaky`) restore direct indoor ceiling lights and local-light shadow masks without DXR 1.1 or `LARP_ALLOW_NO_RT=1`.
    - 9 screen-space ambient GI, reflection-miss, sky-probe, and volumetric haze stand-in hooks (`ambient.rs`) with LDS-tiled Wave64 gather, bright-weighted room irradiance, and asymmetric slow-decay room memory so turning away from indoor lights stays naturally lit.
    - Unbuilt RT BVH walkers use a zero-stall `empty_ready()` path.
-4. **FSR 3.1.6 AA, 8 GB VRAM Protection & F9 Overlay:**
+4. **FSR 3.1.6 AA, 8 GB VRAM / RAM Protection, QoL & F9 Overlay:**
    - Fixes typeless depth/stencil usage flags passed to FidelityFX / FSR 3.1.6 and adds the `ultra quality` (`0.77`) preset alongside `native`, `quality`, `balanced`, `performance`, and `ultra performance`.
    - Auto-caps kept texture mip levels at `512 MiB` on `<= 8 GiB` VRAM cards (`LARP_KEPT_MIPS_MB=off` disables) to prevent PCIe shared-RAM spill on 8 GB RX 5700 / 5700 XT cards.
+   - Ported from [MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe) (GPL-3.0-or-later): D3D12 VRAM residency priorities (`LARP_RESIDENCY_PRIORITY`, keeps render targets/depth buffers resident on 8 GB GPUs), 256 KiB shared small-copy heaps (`LARP_PACK_COPIES`, saves ~1 GB VRAM on AMD), ≤24 GiB RAM auto memory saver (`LARP_MEMORY_SAVER`), optional binary Depth-of-Field disable (`LARP_DOF=off` / `LARP_NO_DOF=1`), foreground display keep-awake, and opt-in shared owned-copy slabs (`LARP_OWNED_SLAB=1`).
    - Adds `Res` (`render -> output`) and `Upscale` (`FSR 3.1.6 <mode>`) rows to the **F9** performance overlay.
 
 ---
@@ -87,7 +88,9 @@ AMD RDNA 1 (GFX10.1 / Navi 10/12/14) lacks three D3D12 hardware features that Xb
 | Short stutters while driving | Set `pipeline_wait = 8` (`LARP_PIPELINE_WAIT_MS=8`). |
 | FSR frame generation stutters or flickers | Use `larp` pacing and disable Adrenalin's global Anti-Lag for `larp.exe`. |
 | F9 / F10 overlay is not in English | Set `language = en` in `data/7952987A/settings.ini` or switch it live in **F10**. |
-| "memory allocation of ... bytes failed" | Ensure your OS page file / swap has enough headroom (~11 GB). |
+| "memory allocation of ... bytes failed" | Ensure your OS page file / swap has enough headroom (~11 GB). On ≤24 GB RAM PCs, `LARP_MEMORY_SAVER` auto-enables to reclaim idle caches sooner. |
+| Want extra FPS / no DoF blur | Set `LARP_DOF=off` (or `LARP_NO_DOF=1`). |
+| GPU hang / `DXGI_ERROR_DEVICE_HUNG` on Windows | Run with `LARP_D3D12_DRED=1` and attach the tail of `logs/play.log` so DRED names the exact shader and faulting resource. |
 
 ---
 
