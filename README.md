@@ -51,6 +51,8 @@ In addition to everything on `rt-off-xmem` (`larp v1.3.0`, `mimalloc`, `larp-rec
 3. Recommended Linux/RADV environment variables:
    - `LARP_RADV_TRANSFER_QUEUE=1` (hardware SDMA copy queue on RADV)
    - `LARP_RAM_TRIM_FREE=1` (optional tighter idle command-allocator cap `16` / `250` resets for 8 GB VRAM cards)
+   - `LARP_DOF=off` (or `LARP_NO_DOF=1`: optional Depth-of-Field disable for extra FPS)
+   - `LARP_D3D12_DRED=1` (optional GPU crash breadcrumbs & page-fault reporting)
    - `WINEDEBUG=-all` `VKD3D_DEBUG=none` `DXVK_LOG_LEVEL=none`
    - Do **not** set `RADV_PERFTEST=nosam` (ReBAR/SAM helps uploads).
 4. In-game shortcuts: **`F9`** performance/VRAM/resolution/upscaler overlay, **`F10`** graphics/language/FOV/Post-FX settings, **`F12`** PNG screenshot.

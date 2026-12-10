@@ -93,7 +93,8 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 |---|---|---|---|
 | **Upstream Base** | `iceboerg00/larp-amd` (`4.6.1` / `larp 1.2`) | `DekompileDisDih/larp-xmem` (`1.6.1` / `larp 1.3.0`) | `freaky-larp-group/freaky-larp` (`2.1.1` / `larp 1.3.0`) |
 | **RDNA 1 Pillars 1–4** | Full | Full (+ 1M & 2M no-RT shadow shaders) | Full (+ 1M & 2M no-RT shadow shaders) |
-| **`mimalloc`, `larp-recomp`, ReBAR Heap, AVX2 BCPack, Async Tex/Mip, RADV SDMA** | No | Yes | Yes |
+| **`MrEikka/jaxe` 8 GB VRAM/RAM/DoF/Awake Ports** | `residency`, `copyheaps`, `ownedslab`, `memory_saver`, `nodof`, `display_awake` | `residency` & `ownedslab` (upstream) | `residency` & `ownedslab` (upstream) + `copyheaps`, `memory_saver`, `nodof`, `display_awake` |
+| **`mimalloc`, `larp-recomp`, ReBAR `GPU_UPLOAD`, AVX2 BCPack, Async Tex/Mip, RADV SDMA** | No | Yes (`LARP_REBAR_FED_HEAP`) | Yes (+ `LARP_REBAR_BUFOBJ` & `LARP_REBAR_TAKEN`) |
 | **Wine+AMD Idle Allocator Cap/Retirement (`allocators.rs`) & Color-RT Alias Exclusion (`poolheap.rs`)** | No | No | **Yes (`98825fe`)** |
 | **AMD Windows RX 6000 / Adrenalin Suite (`amdgen`, Anti-Lag 2)** | Full `larp-amd 4.6.1` | `larp-xmem` Linux/RADV stack | `freaky-larp` Linux/RADV stack |
 | **Dynamic Weather, FOV Sliders, Post-FX Toggles, F12 PNG, Linux Launcher** | No | Yes | Yes (with R2 updater URL) |
