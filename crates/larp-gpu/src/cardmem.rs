@@ -303,6 +303,28 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// Whether small host copies are packed into shared 256 KiB heaps
+/// (`crate::copyheaps`): enabled automatically on AMD GPUs with a VRAM
+/// budget under 17 GiB (where committed 64 KiB buffers take 256 KiB each).
+/// Override with `LARP_PACK_COPIES=1` or `0`.
+/// Ported from `MrEikka/jaxe` (GPL-3.0-or-later).
+pub(crate) fn pack_copies() -> bool {
+    const PACK_UNDER: u64 = 17 << 30;
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            _ => None,
+        });
+    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ASKED.unwrap_or_else(|| match BY_CARD.get() {
+        Some(&pack) => pack,
+        None => figures().is_some_and(|f| {
+            *BY_CARD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()) && f.budget < PACK_UNDER)
+        }),
+    })
+}
+
 /// The bytes [`may_place`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
 

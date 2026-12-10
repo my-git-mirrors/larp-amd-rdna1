@@ -2151,7 +2151,10 @@ impl Shadow {
             });
             match pooled {
                 Some(buffer) => buffer,
-                None => host()?.owned_title_buffer(size, None)?,
+                None => crate::copyheaps::buffer(size, |heap, offset| {
+                    host()?.owned_title_buffer(size, Some((heap, offset)))
+                })
+                .or_else(|| host()?.owned_title_buffer(size, None))?,
             }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
@@ -2361,7 +2364,9 @@ impl Shadow {
             });
             (b, ptr as usize)
         } else {
-            (host.uav_buffer(crate::hostmem::Pool::Copies, size)?, 0)
+            let buffer = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size))
+                .or_else(|| host.uav_buffer(crate::hostmem::Pool::Copies, size))?;
+            (buffer, 0)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.

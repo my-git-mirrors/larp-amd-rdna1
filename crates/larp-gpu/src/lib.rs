@@ -33,6 +33,10 @@ pub mod cardmem;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
+mod copyheaps;
+mod display_awake;
+mod memory_saver;
+mod nodof;
 pub mod heapfeed;
 mod heapscatter;
 /// What ends the host's render passes, counted.

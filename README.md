@@ -2,7 +2,7 @@
 
 **larp-amd-rdna1** adds native **AMD RDNA 1 (Radeon RX 5000 series — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT)** compatibility to larp (the Xbox Series compatibility layer), while keeping full support for RDNA 2 / 3 / 4, NVIDIA, and Intel GPUs.
 
-The **`rt-off-freaky`** branch is based on **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`2.0.0`, commit `abf32ef`)** — the successor to `DekompileDisDih/larp-xmem` (`1.6.1` / `larpcity/larp v1.3.0`) — combined with the full 4-pillar **RDNA 1 no-RT (`rt-off`)** compatibility layer.
+The **`rt-off-freaky`** branch is based on **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`2.1.1`, commit `1d40a7e`)** — the successor to `DekompileDisDih/larp-xmem` (`1.6.1` / `larpcity/larp v1.3.0`) — combined with the full 4-pillar **RDNA 1 no-RT (`rt-off`)** compatibility layer and 8 GB VRAM / RAM optimizations ported from **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)** (GPL-3.0-or-later).
 
 **This repository contains no game files, code or assets.** You supply your own. `larp-amd-rdna1` is not affiliated with or endorsed by any game developer or publisher.
 
@@ -12,17 +12,23 @@ The **`rt-off-freaky`** branch is based on **[freaky-larp-group/freaky-larp](htt
 
 - **`rt-off`**: Fork of [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (`amd-4.6.1`) + 4-pillar RDNA 1 no-RT compatibility.
 - **`rt-off-xmem`**: Merges [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) (`1.6.1` / `larpcity/larp v1.3.0`) + 4-pillar RDNA 1 no-RT compatibility.
-- **`rt-off-freaky`** *(this branch)*: Merges [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`2.0.0` / `larpcity/larp v1.3.0`) + 4-pillar RDNA 1 no-RT compatibility. See [CHANGES.md](CHANGES.md) for the complete diff against upstream and sibling branches.
+- **`rt-off-freaky`** *(this branch)*: Merges [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`2.1.1` / `larpcity/larp v1.3.0`) + 4-pillar RDNA 1 no-RT compatibility + `MrEikka/jaxe` VRAM/RAM ports. See [CHANGES.md](CHANGES.md) for the complete diff against upstream and sibling branches.
 
 ---
 
 ## What `rt-off-freaky` adds over `rt-off-xmem`
 
-In addition to everything on `rt-off-xmem` (`larp v1.3.0`, `mimalloc`, `larp-recomp`, ReBAR direct-write heap, off-thread mip/texture recorders, AVX2/BMI2 BCPack/BC7, RADV SDMA transfer queue, async compute, dynamic weather fix, FOV sliders, Post-FX toggles, F12 PNG screenshots), **`freaky-larp 2.0.0`** adds two high-impact Wine/Proton + AMD RADV fixes (`98825fe`):
+In addition to everything on `rt-off-xmem` (`larp v1.3.0`, `mimalloc`, `larp-recomp`, ReBAR direct-write heap, off-thread mip/texture recorders, AVX2/BMI2 BCPack/BC7, RADV SDMA transfer queue, async compute, dynamic weather fix, FOV sliders, Post-FX toggles, F12 PNG screenshots), **`freaky-larp 2.1.1`** + ported **`MrEikka/jaxe`** modules add:
 
-- **Command-allocator idle cap & reset-age retirement (`crates/larp-gpu/src/allocators.rs`):** Caps idle D3D12 command allocators (`LARP_ALLOCATOR_FREE_CAP`, default `32` under Wine, `16` with `LARP_RAM_TRIM_FREE=1`, `64` native Windows) and retires allocators after `LARP_ALLOCATOR_MAX_RESETS` resets (default `1000` under Wine, `250` with `LARP_RAM_TRIM_FREE=1`) so RADV/vkd3d-proton command-buffer IBs ("named by no pool" VRAM) cannot grow unbounded across long sessions.
-- **Exclude color RTs from Wine+AMD alias pool (`crates/larp-gpu/src/poolheap.rs`):** Excludes `ALLOW_RENDER_TARGET` color textures from the aliased heap on Wine/Proton + AMD (`LARP_ALIAS_NO_COLOR_RT`, default `true` on Wine+AMD) to prevent RADV DCC / fast-clear colored speck artifacts while keeping aliasing active for depth targets, UAV textures, and buffers.
-- **Updated launcher updater (`linux/launcher/updater.py`) & R2/Radicle release docs (`docs/release-r2-radicle.md`).**
+- **Direct ReBAR `GPU_UPLOAD` VRAM writes (`LARP_REBAR_BUFOBJ` & `LARP_REBAR_TAKEN`):** Direct CPU→VRAM writes for buffer objects and non-readback taken buffers on ReBAR GPUs (with automatic fallback on non-ReBAR cards).
+- **Static sampler descriptor tables (`d0bed0c`, `59f956f`):** Keeps PSO caches valid across runs under vkd3d-proton (extended to preserve `SAMPLER_SPACE + shift` and 64-dword root budget for RDNA 1 mesh-as-compute pipelines).
+- **Command-allocator idle cap & color-RT alias exclusion (`98825fe`):** Caps idle D3D12 command allocators (`LARP_ALLOCATOR_FREE_CAP` / `LARP_ALLOCATOR_MAX_RESETS`) and excludes `ALLOW_RENDER_TARGET` color textures from the Wine+AMD alias pool (`LARP_ALIAS_NO_COLOR_RT`).
+- **8 GB VRAM & ≤24 GB RAM optimizations ported from [MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe) (GPL-3.0-or-later):**
+  - **Shared 256 KiB small-copy heaps (`copyheaps.rs`, `LARP_PACK_COPIES`):** Packs ≤64 KiB host copies into shared 256 KiB heaps on AMD cards under 17 GiB VRAM budget, eliminating AMD's 256 KiB committed-buffer alignment waste (~1 GB VRAM saved on 8 GB GPUs).
+  - **Auto RAM memory saver (`memory_saver.rs`, `LARP_MEMORY_SAVER=auto|1|0`):** Reclaims idle system-RAM graphics caches faster on PCs with ≤24 GiB physical RAM.
+  - **Optional Depth-of-Field disable (`nodof.rs`, `LARP_DOF=off` / `LARP_NO_DOF=1`):** Clean binary GFX10 circle-of-confusion clamp patch to disable DoF blur for extra RDNA 1 FPS when opted in.
+  - **Display keep-awake (`display_awake.rs`):** Prevents display/system sleep while the game window is active and foregrounded.
+- **~90 upstream `larpcity/larp` fixes:** Barrier deduplication, coalesced fed-heap staging (`#936`), Wave32 `wave_base` optimization, alias-pool residency priority (`#4650`), `2560x1080` ultrawide, photo mode screenshot saving, offline DLC licenses, and KB/M + stability fixes.
 
 ### RDNA 1 Compatibility Layer (4 Pillars — automatic on GPUs lacking hardware support)
 1. **Mesh-as-Compute + 3-Phase Batching:** Lowers mesh shaders to compute shaders + passthrough vertex shaders with 128-bit aligned VMEM loads/stores, a shared 160 MiB scratch ring buffer, and 3-phase batched deferred draw execution integrated with state deduplication.
@@ -66,10 +72,11 @@ In addition to everything on `rt-off-xmem` (`larp v1.3.0`, `mimalloc`, `larp-rec
 
 ## Credits and license
 
-- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`2.0.0`) & **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — the Linux/RADV performance fork that this branch builds on.
+- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`2.1.1`) & **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — the Linux/RADV performance fork that this branch builds on.
+- **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)** (GPL-3.0-or-later, and its upstream GPL-3.0 contributors) — source of the ported `copyheaps.rs` (small-copy 256 KiB heap packing), `memory_saver.rs` (≤24 GiB RAM idle-cache policy), `nodof.rs` (GFX10 DoF CoC clamp patch), and `display_awake.rs` (foreground display keep-awake) modules.
 - **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — the AMD fork behind the `rt-off` branch and AMD-specific fixes.
 - **[larpcity/larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, and their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** / **VIctory-RDNA1-Hybrid** / **VIctory-xmem** — original base and no-RT stand-in concepts.
-- **Slaktarn700**, **lekrsu**, **Darner**, and **MrEikka/jaxe**.
+- **Slaktarn700**, **lekrsu**, and **Darner**.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
