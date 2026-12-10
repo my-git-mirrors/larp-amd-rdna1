@@ -58,8 +58,16 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
   - Auto-caps kept texture mip levels at `512 MiB` on GPUs with `<= 8 GiB` dedicated VRAM (`LARP_KEPT_MIPS_MB=off` disables) to prevent PCIe shared-RAM spill on 8 GB RX 5700 / 5700 XT cards.
 - **`crates/larp-gpu/src/overlay/perf.rs`**, **`crates/larp-gpu/src/dlss.rs`**, **`crates/larp-gpu/src/host.rs`**:
   - Adds `Res` (`render -> output`) and `Upscale` (`FSR 3.1.6 <mode>`) rows to the `F9` performance overlay.
-- **`.github/workflows/release.yml`**, **`README.md`**, **`CHANGELOG.md`**:
-  - Adds automated Windows x64 release build & zip publishing on every push, RDNA 1 documentation + hardware test table, and per-commit changelog from `2026.12.06-amd-4.3-test1` onwards.
+- **`version.toml`**, **`AGENTS.md`**, **`README.md`**, **`CHANGELOG.md`**:
+  - Adds branch provenance manifest (`version.toml`) for manual single-tag release packaging, agent upstream-update & versioning guide (`AGENTS.md`), RDNA 1 documentation + hardware test table, and per-commit changelog from `2026.12.06-amd-4.3-test1` onwards.
+
+### Ported from [MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe) (GPL-3.0-or-later)
+- **`crates/larp-gpu/src/residency.rs`**, **`heaps.rs`**, **`resource.rs`**, **`host.rs`**: Sets D3D12 residency priorities (`ID3D12Device1::SetResidencyPriority`, `LARP_RESIDENCY_PRIORITY`, on by default): `Critical` (`HIGH`) for committed render targets, depth textures/twins, and card heaps; `Elevated` for UAV/mapped card buffers; `Low` for upload/readback/shared heaps so WDDM evicts cold streamed textures before hot targets on 8 GB GPUs.
+- **`crates/larp-gpu/src/copyheaps.rs`**, **`cardmem.rs`**, **`host.rs`**, **`shadow.rs`**: Packs small (≤64 KiB) `owned_copy` and `uploaded_copy` host buffers into shared 256 KiB D3D12 heaps on AMD GPUs under 17 GiB VRAM budget (`LARP_PACK_COPIES=1|0`), eliminating AMD's 256 KiB minimum committed-buffer alignment waste (~1 GB VRAM saved on 8 GB cards).
+- **`crates/larp-gpu/src/ownedslab.rs`**, **`shadow.rs`**: Opt-in shared 16 MiB slabs for owned GPU copies (`LARP_OWNED_SLAB=1`, off by default on AMD for stability).
+- **`crates/larp-gpu/src/memory_saver.rs`**, **`host.rs`**: Automatically shortens idle system-RAM shadow eviction timeouts (`[5s, 3s, 2s]`) on PCs with ≤24 GiB installed RAM (`LARP_MEMORY_SAVER=auto|1|0`).
+- **`crates/larp-gpu/src/nodof.rs`**, **`pipeline.rs`**: Optional GFX10 binary circle-of-confusion clamp patch (`LARP_DOF=off` / `LARP_NO_DOF=1`; stock DoF kept on by default) to disable depth-of-field blur cleanly for extra FPS.
+- **`crates/larp-gpu/src/display_awake.rs`**, **`host.rs`**: Keeps display/system awake (`SetThreadExecutionState`) only while the game window is foregrounded and visible.
 
 ---
 

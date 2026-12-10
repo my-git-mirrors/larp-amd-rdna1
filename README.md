@@ -107,9 +107,10 @@ Copy `target\release\larp.exe` (or `target\x86_64-pc-windows-msvc\release\larp.e
 ## Credits and License
 
 - **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — upstream AMD fork behind `rt-off`.
-- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`2.0.0`) & **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — Linux/RADV performance forks behind `rt-off-freaky` and `rt-off-xmem`.
+- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`2.1.1`) & **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — Linux/RADV performance forks behind `rt-off-freaky` and `rt-off-xmem`.
+- **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)** (GPL-3.0-or-later, and its upstream GPL-3.0 contributors) — source of the ported `residency.rs` (D3D12 VRAM residency priorities), `copyheaps.rs` (256 KiB shared small-copy heaps), `ownedslab.rs` (opt-in shared owned-copy slabs), `memory_saver.rs` (≤24 GiB RAM idle-cache policy), `nodof.rs` (GFX10 DoF CoC clamp patch), and `display_awake.rs` (foreground display keep-awake) modules, plus RX 6000 fixes.
 - **[larpcity/larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, and their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** / **VIctory-RDNA1-Hybrid** / **VIctory-xmem** — original base and no-RT stand-in concepts.
-- **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera), **MrEikka/jaxe** (RX 6000 fixes), **Slaktarn700**, and **lekrsu**.
+- **[Darner](https://github.com/tyr0nsur/Darner)** (DualSense, button prompts, mouse camera), **Slaktarn700**, and **lekrsu**.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
