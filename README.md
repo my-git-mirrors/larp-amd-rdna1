@@ -12,9 +12,9 @@ Each branch maintains its own `version.toml` manifest and `CHANGES.md` detailing
 
 | Branch | Base (`larpcity/larp`) | Merged Project | Best For |
 |---|---|---|---|
-| **`rt-off`** *(default)* | `1.2` (`6b5c936`) | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) `4.6.1` | **Windows & baseline stability** — full `larp-amd 4.6.1` AMD/Adrenalin suite (`amdgen`, Anti-Lag 2, RX 6000 workarounds) + 4-pillar RDNA 1 no-RT layer. See [CHANGES.md](CHANGES.md). |
-| **`rt-off-xmem`** | `1.3.0` (`437167f`) | [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) `1.6.1` | **Linux / RADV performance & extra features** — `larp v1.3.0`, `mimalloc`, `larp-recomp` (52 recompiled CPU functions), ReBAR direct-write heap, async mip/texture recorders, AVX2/BMI2 BCPack/BC7, RADV SDMA transfer queue, dynamic weather fix, FOV sliders, Post-FX toggles, F12 PNG screenshots + 4-pillar RDNA 1 no-RT layer. |
-| **`rt-off-freaky`** | `1.3.0` (`437167f`) | [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) `2.0.0` | **Recommended for Linux / RADV + 8 GB VRAM** — everything in `rt-off-xmem` **plus** `freaky-larp 2.0.0`'s idle command-allocator cap/retirement (prevents RADV "named by no pool" VRAM growth over long sessions) and Wine+AMD color-RT alias-pool exclusion (fixes RADV DCC colored speck artifacts). |
+| **`rt-off`** *(default, active)* | `1.2` (`6b5c936`) | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) `4.6.1` | **Windows & baseline stability** — full `larp-amd 4.6.1` AMD/Adrenalin suite (`amdgen`, Anti-Lag 2, RX 6000 workarounds) + 4-pillar RDNA 1 no-RT layer + `MrEikka/jaxe` 8 GB VRAM residency/heap-packing/RAM/DoF/awake ports. See [CHANGES.md](CHANGES.md). |
+| **`rt-off-freaky`** *(active)* | `1.3.0` (`c9aa30a`) | [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) `2.1.1` | **Recommended for Linux / RADV & max FPS** — `larp v1.3.0`, `mimalloc`, `larp-recomp`, direct ReBAR `GPU_UPLOAD` writes (`LARP_REBAR_FED_HEAP`, `LARP_REBAR_BUFOBJ`, `LARP_REBAR_TAKEN`), static-sampler PSO caching, Wine+AMD allocator/alias fixes, `2560x1080` ultrawide, photo mode, offline DLC licenses, `MrEikka/jaxe` VRAM/RAM/DoF/awake ports + 4-pillar RDNA 1 no-RT layer. |
+| `rt-off-xmem` *(legacy)* | `1.3.0` (`437167f`) | [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) `1.6.1` | Superseded by `rt-off-freaky` (which continues `larp-xmem 1.6.1`). |
 
 ---
 
@@ -27,9 +27,8 @@ larp-amd-rdna1_v<fork>_<branch>_<merged><merged_ver>_<base><base_ver>_<short_sha
 ```
 
 Examples:
-- `larp-amd-rdna1_v0.2.0_rt-off_amd4.6.1_larp1.2_<sha>.zip`
-- `larp-amd-rdna1_v0.2.0_rt-off-xmem_xmem1.6.1_larp1.3.0_<sha>.zip`
-- `larp-amd-rdna1_v0.2.0_rt-off-freaky_freaky2.0.0_larp1.3.0_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0_rt-off_amd4.6.1_larp1.2_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0_rt-off-freaky_freaky2.1.1_larp1.3.0_<sha>.zip`
 
 Each archive ships with `bin/larp.exe` (with the build version embedded into `play.log` and the title bar), matching `bin/shader-replace/`, `version.toml`, `BUILD.txt`, `CHANGES.md`, `README.md`, and `LICENSE`.
 

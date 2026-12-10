@@ -70,9 +70,10 @@ Before applying upstream changes, verify how they interact with the **4 RDNA 1 c
    - Ensure `target/x86_64-pc-windows-msvc/release/larp.exe` builds with zero errors.
    - Verify all `target/shader-replace/*.dxil` shaders and embedded `.nort.dxil` (and `.nort.wide.dxil` on `rt-off-freaky`) shaders compile cleanly.
    - Note for Linux cross-builds with `clang-cl` + MSVC sysroot: use `CC_x86_64_pc_windows_msvc=clang` (with MSVC/Win10 `-isystem` paths) and `CXX_x86_64_pc_windows_msvc=clang-cl` so `blake3`'s `.S` assembly build does not fail on read-only cargo registries.
-2. Update `version.toml` (`[[merged]]` version/commit and `[base]` commit if updated) and `CHANGES.md` (document new upstream changes and any RDNA 1 adjustments).
-3. Run a privacy check (`git diff`) to ensure no personal usernames, local home paths, tokens, or personal emails appear in any tracked file or commit metadata.
-4. Commit with the repository's configured identity (`BluTiger <65156144+Blu-Tiger@users.noreply.github.com>`). **Do not push** unless explicitly asked by the user.
+2. Update `version.toml` (`[[merged]]` version/commit and `[base]` commit if updated).
+3. **Pre-commit & pre-push documentation check (required on every active branch — `rt-off` and `rt-off-freaky`):** Before committing and before pushing commits, verify that **`README.md`**, **`CHANGES.md`**, and **`CHANGELOG.md`** (where present) are completely up to date on every active branch (new upstream versions/commits, ported features/switches, branch comparison tables, and GPL-3.0-or-later credits).
+4. Run a privacy check (`git diff`) to ensure no personal usernames, local home paths, tokens, or personal emails appear in any tracked file or commit metadata.
+5. Commit with the repository's configured identity (`BluTiger <65156144+Blu-Tiger@users.noreply.github.com>`). **Do not push** unless explicitly asked by the user — and before pushing, re-verify that `README.md`, `CHANGES.md`, and `CHANGELOG.md` are up to date across all active branches.
 
 ---
 
@@ -113,7 +114,7 @@ Examples:
 
 ### Manual Single-Tag Release Process
 - **No GitHub/Gitea Actions release workflows** are kept in the repository; releases are built locally and uploaded manually under a **single release tag** (e.g., `v0.2.0`, `v0.3.0`) containing the zip artifacts for every active branch.
-- Bump `[fork] version` in `version.toml` across all active branches together when cutting a new release tag.
+- Bump `[fork] version` in `version.toml` across all active branches together when cutting a new release tag, and verify `README.md`, `CHANGES.md`, and `CHANGELOG.md` (where present) are up to date on every active branch before committing or pushing.
 - Each release `.zip` contains:
   - `bin/larp.exe`
   - `bin/shader-replace/*` (all compiled `.dxil`, `.views`, `.interface` files)

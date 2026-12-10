@@ -5,8 +5,18 @@ Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [ice
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
-## [Unreleased] – larp-amd-rdna1 (`rt-off`)
+## [v0.3.0] – 2026-12-10 (`rt-off`)
 
+- `cce641e` (2026-12-10) Bump version.toml to v0.3.0
+- `fd0cb32` (2026-12-10) Add AGENTS.md and port jaxe VRAM/residency/RAM/DoF/awake optimizations (GPL-3.0)
+- `8280d31` (2026-12-10) Update main README on rt-off with all three branches and release naming
+
+## [v0.2.0] – 2026-12-09 (`rt-off`)
+
+- `a10b0b3` (2026-12-09) Remove release workflow (manual release builds)
+- `8dd5742` (2026-12-09) Add version.toml manifest and underscore artifact versioning in release workflow
+- `47c4fb0` (2026-12-09) Add CHANGES.md documenting rt-off differences from upstream
+- `0e7df6b` (2026-12-09) Refresh fork commit hashes in CHANGELOG.md
 - `dc7a5b1` (2026-12-09) Add Tested on hardware section to README.md
 - `3ced1dd` (2026-12-09) Add GitHub Actions autobuild and release workflow (exe zip on push)
 - `918f64e` (2026-12-09) Switch CHANGELOG.md to per-commit log from 2026.12.06-amd-4.3-test1 onwards

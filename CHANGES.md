@@ -80,12 +80,13 @@ All upstream `larp-amd 4.6.1` features remain intact on `rt-off`:
 
 ---
 
-## 3. Summary Comparison: `rt-off` vs. `rt-off-xmem`
+## 3. Summary Comparison: `rt-off` vs. `rt-off-freaky`
 
-| Area | `rt-off` *(this branch)* | `rt-off-xmem` |
+| Area | `rt-off` *(this branch)* | `rt-off-freaky` |
 |---|---|---|
-| **Upstream Base** | `iceboerg00/larp-amd` (`amd-4.6.1`) | `DekompileDisDih/larp-xmem` (`1.6.1` / `larp v1.3.0`) |
+| **Upstream Base** | `iceboerg00/larp-amd` (`amd-4.6.1` / `larp 1.2`) | `freaky-larp-group/freaky-larp` (`2.1.1` / `larp v1.3.0`) |
 | **RDNA 1 Pillars 1–4** | Full | Full (+ 1M & 2M embedded no-RT shadow shaders + state-deduped mesh batching) |
-| **AMD Windows RX 6000 / Adrenalin Suite (`amdgen`, Anti-Lag 2)** | Full `larp-amd 4.6.1` suite | `larp-xmem` Linux/RADV-focused AMD stack |
-| **Native CPU Recomp (`larp-recomp`), `mimalloc`, ReBAR Heap, AVX2 BCPack, Async Tex/Mip Recorders, RADV SDMA Queue** | Not included | Included from `larp-xmem 1.6.1` |
-| **Dynamic Weather, FOV Sliders, Post-FX Toggles, F12 PNG, Linux Launcher** | Not included | Included from `larp-xmem 1.6.1` |
+| **`MrEikka/jaxe` 8 GB VRAM/RAM/DoF/Awake Ports** | `residency`, `copyheaps`, `ownedslab`, `memory_saver`, `nodof`, `display_awake` | `residency` & `ownedslab` (upstream) + `copyheaps`, `memory_saver`, `nodof`, `display_awake` |
+| **AMD Windows RX 6000 / Adrenalin Suite (`amdgen`, Anti-Lag 2)** | Full `larp-amd 4.6.1` suite | `freaky-larp` Linux/RADV-focused AMD stack |
+| **Native CPU Recomp (`larp-recomp`), `mimalloc`, ReBAR `GPU_UPLOAD`, AVX2 BCPack, RADV SDMA, Wine+AMD Allocator/Alias Fixes** | Not included | Included from `freaky-larp 2.1.1` |
+| **Dynamic Weather, FOV Sliders, Post-FX Toggles, `2560x1080`, Photo Mode, Offline DLC, Linux Launcher** | Not included | Included from `freaky-larp 2.1.1` |
