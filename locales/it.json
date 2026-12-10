@@ -300,9 +300,9 @@
     "setting.hair_gpu_memory_budget.label": "Budget di memoria dei capelli",
     "setting.hair_simulation_quality.about": "Qualità della simulazione dei capelli.",
     "setting.hair_simulation_quality.label": "Qualità della simulazione dei capelli",
-    "setting.hud_placement.about": "Posizione dell'HUD su uscita nativa ultrawide: al centro o ai bordi dello schermo. Con l'HUD ultrawide disattivato sposta solo il radar.",
+    "setting.hud_placement.about": "Posizionamento sperimentale del radar su uscita nativa ultrawide.",
     "setting.hud_placement.label": "Posizione dell'HUD",
-    "setting.hud_scale.about": "Dimensione dell'HUD su uscita nativa ultrawide. Con l'HUD ultrawide disattivato ridimensiona solo il radar, ancorato in basso a sinistra.",
+    "setting.hud_scale.about": "Dimensione sperimentale del radar, ancorato in basso a sinistra.",
     "setting.hud_scale.label": "Scala dell'HUD",
     "setting.imposter_quality.about": "Qualità degli imposter (sagome piatte per gli oggetti lontani).",
     "setting.imposter_quality.label": "Qualità degli imposter",
@@ -525,6 +525,8 @@
     "setting.fov_third_on_foot.about": "Ampiezza della visuale dietro il personaggio a piedi, in gradi orizzontali a 16:9. Il valore predefinito è quello del gioco. Solo versione 1.0.2.1. Il valore è esatto per la visuale normale del gioco; dove la sua telecamera è più larga o più stretta, lo è anche il risultato.",
     "setting.fov_third_on_foot.label": "FOV: terza persona, a piedi",
     "setting.fov_third_vehicle.about": "Ampiezza della visuale dietro il tuo veicolo, in gradi orizzontali a 16:9. Il valore predefinito è quello del gioco. Solo versione 1.0.2.1. Il valore è esatto per la visuale normale del gioco; dove la sua telecamera è più larga o più stretta, lo è anche il risultato.",
-    "setting.fov_third_vehicle.label": "FOV: terza persona, veicolo"
+    "setting.fov_third_vehicle.label": "FOV: terza persona, veicolo",
+    "menu.choice.custom": "personalizzato",
+    "menu.choice.special": "speciale"
   }
 }

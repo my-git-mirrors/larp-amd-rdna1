@@ -299,9 +299,9 @@
     "setting.hair_gpu_memory_budget.label": "Budżet pamięci włosów",
     "setting.hair_simulation_quality.about": "Jakość symulacji włosów.",
     "setting.hair_simulation_quality.label": "Symulacja włosów",
-    "setting.hud_placement.about": "Położenie HUD przy natywnym obrazie ultrapanoramicznym: na środku lub przy krawędziach ekranu. Przy wyłączonym HUD ultrapanoramicznym przesuwa tylko radar.",
+    "setting.hud_placement.about": "Eksperymentalne położenie radaru przy natywnym obrazie ultrapanoramicznym.",
     "setting.hud_placement.label": "Położenie HUD",
-    "setting.hud_scale.about": "Rozmiar HUD przy natywnym obrazie ultrapanoramicznym. Przy wyłączonym HUD ultrapanoramicznym zmienia tylko rozmiar radaru, zakotwiczonego w lewym dolnym rogu.",
+    "setting.hud_scale.about": "Eksperymentalny rozmiar radaru, zakotwiczonego w lewym dolnym rogu.",
     "setting.hud_scale.label": "Skala HUD",
     "setting.imposter_quality.about": "Jakość imposterów (płaskich zastępników dalekich obiektów).",
     "setting.imposter_quality.label": "Jakość imposterów",
@@ -524,6 +524,8 @@
     "setting.fov_third_on_foot.about": "Szerokość widoku zza postaci pieszo, w stopniach w poziomie przy 16:9. Domyślnie wartość z gry. Tylko wersja 1.0.2.1. Liczba jest dokładna dla zwykłego widoku gry; tam, gdzie jej kamera jest szersza lub węższa, taki jest też wynik.",
     "setting.fov_third_on_foot.label": "FOV: trzecia osoba, pieszo",
     "setting.fov_third_vehicle.about": "Szerokość widoku zza twojego pojazdu, w stopniach w poziomie przy 16:9. Domyślnie wartość z gry. Tylko wersja 1.0.2.1. Liczba jest dokładna dla zwykłego widoku gry; tam, gdzie jej kamera jest szersza lub węższa, taki jest też wynik.",
-    "setting.fov_third_vehicle.label": "FOV: trzecia osoba, pojazd"
+    "setting.fov_third_vehicle.label": "FOV: trzecia osoba, pojazd",
+    "menu.choice.custom": "niestandardowa",
+    "menu.choice.special": "specjalna"
   }
 }

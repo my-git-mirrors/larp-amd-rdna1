@@ -700,6 +700,22 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Takes `block`'s terminator, so that it can end otherwise, and makes
+    /// every phi that came from `block` come from `to` (the block that now
+    /// leads where `block` led).
+    pub(crate) fn reroute(&mut self, block: usize, to: usize) -> Option<Term> {
+        for inst in &mut self.insts {
+            if let Op::Phi(inc) = &mut inst.op {
+                for (_, blk) in inc {
+                    if *blk == block {
+                        *blk = to;
+                    }
+                }
+            }
+        }
+        self.blocks[block].term.take()
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)

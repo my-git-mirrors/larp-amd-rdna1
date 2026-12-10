@@ -16,11 +16,14 @@ import codecs
 import math
 import os
 import re
+import shutil
 import signal
 import shlex
 import sys
 import time
+import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -29,7 +32,7 @@ CONFIG_PATH = Path(
     os.environ.get("LARP_ENV_FILE", str(Path.home() / ".config/larp/linux.env"))
 ).expanduser()
 
-RESOLUTIONS = ["3440x1440", "2560x1440", "1920x1080", "3840x2160", "5120x1440", "1664x936"]
+RESOLUTIONS = ["3440x1440", "2560x1080", "2560x1440", "1920x1080", "3840x2160", "5120x1440", "1664x936"]
 UPSCALERS = ["fsr", "dlss", "none"]
 SCALES = ["quality", "balanced", "performance", "native"]
 FG_MODES = ["2x", "3x", "4x", "off"]
@@ -54,6 +57,27 @@ FRAME_CAPS = [
 ]
 TEX_DETAILS = ["full", "1 level down", "2 levels down"]
 STREAM_BUDGETS = ["auto", "4096", "6144", "8192", "10240"]
+# Xbox Store durable add-ons the title asks larp's offline store about; a
+# checked one is reported as owned through LARP_OWNED_DURABLES.
+DLC_ADDONS = [
+    ("Ultimate Edition Upgrade", "9PN4LLBR8RCH"),
+    ("Vice City Pack", "9PLVSSH8849X"),
+]
+
+
+def parse_owned_durables(raw: str) -> list[str]:
+    """Mirror of larp's xstore parser: comma/space-separated alphanumeric IDs."""
+    s = raw.strip()
+    if s.lower() in ("", "none", "off", "false", "0"):
+        return []
+    out: list[str] = []
+    for tok in s.replace(",", " ").split():
+        tok = tok.upper()
+        if tok.isascii() and tok.isalnum() and tok not in out:
+            out.append(tok)
+    return out
+
+
 PROMPT_STYLES = [
     ("Auto-detect", "auto"),
     ("Keyboard & Mouse", "keys"),
@@ -354,6 +378,23 @@ QPushButton#ghost, QLabel#chip, QPlainTextEdit { border-radius: 0; }
 QCheckBox::indicator { border-radius: 0; }
 QCheckBox::indicator:checked { background: #ff5c8a; border-color: #ff5c8a; }
 QCheckBox::indicator:indeterminate { background: #86868f; border-color: #86868f; }
+QFrame#updatesHero { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #2a1924, stop:1 #15151c); border: 1px solid #54303f; border-radius: 8px; }
+QLabel#updatesEyebrow { color: #ff87aa; font-size: 9pt; font-weight: 700; letter-spacing: 2px; }
+QLabel#updatesTitle { color: #74d9a0; font-size: 20pt; font-weight: 700; }
+QLabel#updatesDescription, QLabel#updatesMode { color: #b7aeb9; font-size: 10pt; }
+QLabel#updatesVersion { color: #ffffff; font-size: 15pt; font-weight: 700; }
+QLabel#updatesSection { color: #f1f2f4; font-size: 14pt; font-weight: 700; }
+QLabel#updatesStatus { color: #a9a6b0; font-size: 10pt; }
+QFrame#releaseCard { background: #17171e; border: 1px solid #30303a; border-radius: 8px; }
+QFrame#releaseCard:hover { border-color: #59404c; }
+QLabel#releaseTitle { color: #f7f4f6; font-size: 12pt; font-weight: 700; }
+QLabel#releaseBadge { color: #ff9ab6; font-size: 9pt; font-weight: 700; letter-spacing: 1px; }
+QLabel#releaseNotes { color: #c6c3cc; background: #101015; border: 1px solid #292831; border-radius: 5px; padding: 14px; }
+QPushButton#releaseToggle { background: #25232c; border: 1px solid #38343e; border-radius: 5px; }
+QPushButton#releaseToggle:hover { background: #382832; border-color: #ff5c8a; }
+QPushButton#releaseAction { background: #3b2531; border: 1px solid #a34b6b; border-radius: 5px; padding: 9px 16px; color: #ffdce7; font-weight: 700; }
+QPushButton#releaseAction:hover { background: #593044; border-color: #ff87aa; }
+QPushButton#releaseAction:disabled { background: #222129; border-color: #34323b; color: #85818b; }
 QToolTip { color: #ececf0; background-color: #24242b; border: 1px solid #686875; padding: 5px; }
 QMenu { color: #ececf0; background-color: #24242b; border: 1px solid #686875; padding: 4px; }
 QMenu::item { color: #ececf0; background-color: transparent; padding: 6px 24px; }
@@ -576,6 +617,7 @@ class LauncherConfig:
     texture_detail: str = "full"
     stream_budget: str = "auto"
     prompts: str = "auto"
+    owned_durables: list[str] = field(default_factory=list)
     mangohud: bool = False
     gamemode: bool = False
     game_performance: bool = False
@@ -680,6 +722,7 @@ class LauncherConfig:
         cfg.texture_detail = raw.pop("LARP_TEXTURE_DETAIL", "") or "full"
         cfg.stream_budget = raw.pop("LARP_STREAM_BUDGET", "") or "auto"
         cfg.prompts = raw.pop("LARP_PROMPTS", "") or "auto"
+        cfg.owned_durables = parse_owned_durables(raw.pop("LARP_OWNED_DURABLES", ""))
         cfg.mangohud = raw.pop("LARP_MANGOHUD", "") == "1"
         cfg.gamemode = raw.pop("LARP_GAMEMODE", "") == "1"
         cfg.game_performance = raw.pop("LARP_GAME_PERFORMANCE", "") == "1"
@@ -762,6 +805,10 @@ class LauncherConfig:
             env["LARP_PROMPTS"] = self.prompts
         else:
             env.pop("LARP_PROMPTS", None)
+        if self.owned_durables:
+            env["LARP_OWNED_DURABLES"] = ",".join(self.owned_durables)
+        else:
+            env.pop("LARP_OWNED_DURABLES", None)
         for flag, key in (
             (self.mangohud, "LARP_MANGOHUD"),
             (self.gamemode, "LARP_GAMEMODE"),
@@ -889,6 +936,27 @@ def process_stat(pid: int) -> tuple[int, int] | None:
         return None
 
 
+def running_larp_processes() -> list[tuple[int, int]]:
+    """Find this user's live Wine larp.exe run processes with PID reuse protection."""
+    found: list[tuple[int, int]] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            args = (entry / "cmdline").read_bytes().split(b"\0")
+            if len(args) < 2 or args[0].replace(b"\\", b"/").lower().rsplit(b"/", 1)[-1] != b"larp.exe" or args[1] != b"run":
+                continue
+            pid = int(entry.name)
+            stat = process_stat(pid)
+            if stat:
+                found.append((pid, stat[1]))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
 def process_tree(root: int) -> list[tuple[int, int]]:
     children: dict[int, list[int]] = {}
     starts: dict[int, int] = {}
@@ -924,6 +992,155 @@ def signal_process_tree(tree: list[tuple[int, int]], sig: int) -> int:
     return sent
 
 
+SAVE_FOLDERS = ("saves", "storage")
+DEFAULT_TITLE_ID = "7952987A"
+
+
+def resolve_save_root(larp_home: str | Path) -> Path:
+    data_dir = Path(larp_home).expanduser() / "data"
+    preferred = data_dir / DEFAULT_TITLE_ID
+    if preferred.is_dir():
+        return preferred
+    if data_dir.is_dir():
+        for child in sorted(data_dir.iterdir()):
+            if child.is_dir() and child.name != "screenshots":
+                if any((child / sub).is_dir() for sub in SAVE_FOLDERS):
+                    return child
+    return preferred
+
+
+def save_summary(save_root: Path) -> tuple[int, int]:
+    files = 0
+    total_bytes = 0
+    for sub in SAVE_FOLDERS:
+        folder = save_root / sub
+        if not folder.is_dir():
+            continue
+        for item in folder.rglob("*"):
+            if item.is_file():
+                files += 1
+                try:
+                    total_bytes += item.stat().st_size
+                except OSError:
+                    pass
+    return files, total_bytes
+
+
+def format_bytes(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.2f} MB"
+
+
+def backup_saves_to_zip(save_root: Path, zip_path: Path) -> int:
+    entries: list[tuple[Path, str]] = []
+    for sub in SAVE_FOLDERS:
+        folder = save_root / sub
+        if not folder.is_dir():
+            continue
+        for item in sorted(folder.rglob("*")):
+            if item.is_file():
+                rel = item.relative_to(save_root).as_posix()
+                entries.append((item, rel))
+    if not entries:
+        raise FileNotFoundError(f"No save files found in {save_root}")
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for src, arcname in entries:
+            zf.write(src, arcname)
+    return len(entries)
+
+
+def _normalize_save_arcname(name: str) -> Path | None:
+    parts = [p for p in name.replace("\\", "/").split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    for idx, part in enumerate(parts):
+        low = part.lower()
+        if low in SAVE_FOLDERS:
+            tail = [low, *parts[idx + 1 :]]
+            if len(tail) < 2:
+                return None
+            return Path(*tail)
+    return None
+
+
+def import_saves_from_zip(zip_path: Path, save_root: Path) -> int:
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        mapped: list[tuple[zipfile.ZipInfo, Path]] = []
+        touched_roots: set[str] = set()
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            rel = _normalize_save_arcname(info.filename)
+            if rel is None:
+                continue
+            mapped.append((info, rel))
+            touched_roots.add(rel.parts[0])
+        if not mapped:
+            raise ValueError("Archive does not contain any 'saves/' or 'storage/' files.")
+        save_root.mkdir(parents=True, exist_ok=True)
+        for sub in touched_roots:
+            dst = save_root / sub
+            if dst.exists():
+                shutil.rmtree(dst)
+        root_resolved = save_root.resolve()
+        for info, rel in mapped:
+            target = (save_root / rel).resolve()
+            if root_resolved not in target.parents:
+                raise ValueError(f"Unsafe path in archive: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+        return len(mapped)
+
+
+def import_saves_from_dir(src_dir: Path, save_root: Path) -> int:
+    src_dir = src_dir.resolve()
+    pairs: list[tuple[Path, str]] = []
+    if src_dir.name.lower() in SAVE_FOLDERS:
+        pairs.append((src_dir, src_dir.name.lower()))
+    else:
+        for sub in SAVE_FOLDERS:
+            cand = src_dir / sub
+            if cand.is_dir():
+                pairs.append((cand, sub))
+        if not pairs:
+            for child in sorted(src_dir.iterdir()):
+                if child.is_dir():
+                    sub_pairs = [(child / sub, sub) for sub in SAVE_FOLDERS if (child / sub).is_dir()]
+                    if sub_pairs:
+                        pairs.extend(sub_pairs)
+                        break
+    if not pairs:
+        raise ValueError("Selected folder does not contain 'saves' or 'storage' directories.")
+    save_root.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for src_sub, sub_name in pairs:
+        dst_sub = (save_root / sub_name).resolve()
+        if src_sub.resolve() == dst_sub:
+            copied += sum(1 for p in dst_sub.rglob("*") if p.is_file())
+            continue
+        if dst_sub.exists():
+            shutil.rmtree(dst_sub)
+        shutil.copytree(src_sub, dst_sub)
+        copied += sum(1 for p in dst_sub.rglob("*") if p.is_file())
+    if copied == 0:
+        raise ValueError("Selected save folders are empty.")
+    return copied
+
+
+def delete_saves(save_root: Path) -> int:
+    files, _ = save_summary(save_root)
+    for sub in SAVE_FOLDERS:
+        folder = save_root / sub
+        if folder.is_dir():
+            shutil.rmtree(folder)
+    return files
+
+
 def run_selftest() -> int:
     import tempfile
     import updater
@@ -952,6 +1169,7 @@ def run_selftest() -> int:
             stream_budget="6144",
             texture_detail="1 level down",
             prompts="playstation",
+            owned_durables=["9PN4LLBR8RCH", "9PLVSSH8849X"],
             fsr_fg_version="3.1",
             mangohud=True,
             gamemode=True,
@@ -973,6 +1191,9 @@ def run_selftest() -> int:
         assert loaded.stream_budget == "6144"
         assert loaded.texture_detail == "1 level down"
         assert loaded.prompts == "playstation"
+        assert loaded.owned_durables == ["9PN4LLBR8RCH", "9PLVSSH8849X"]
+        assert parse_owned_durables(" 9pn4llbr8rch  bad;id,9PN4LLBR8RCH ") == ["9PN4LLBR8RCH"]
+        assert parse_owned_durables("none") == []
         assert loaded.fsr_fg_version == "3.1"
         assert loaded.mangohud is True
         assert loaded.gamemode is True
@@ -988,11 +1209,33 @@ def run_selftest() -> int:
         assert env["LARP_HUD_PLACEMENT"] == "screen edges"
         assert env["LARP_HUD_SCALE"] == "75%"
         assert env["LARP_FSR_FG_VERSION"] == "3.1"
+        assert env["LARP_OWNED_DURABLES"] == "9PN4LLBR8RCH,9PLVSSH8849X"
         assert env["LARP_MANGOHUD"] == "1"
         assert env["LARP_GAMEMODE"] == "1"
         assert env["LARP_GAME_PERFORMANCE"] == "1"
         assert env["LARP_GAMESCOPE"] == "1"
         assert env["LARP_GAMESCOPE_ARGS"] == "-W 2560 -H 1440"
+        # Save manager round-trip: backup -> delete -> import zip -> import dir (never touches settings.ini)
+        save_root = resolve_save_root(td)
+        (save_root / "saves" / "slot1").mkdir(parents=True, exist_ok=True)
+        (save_root / "storage").mkdir(parents=True, exist_ok=True)
+        (save_root / "saves" / "slot1" / "save.bin").write_bytes(b"abc123")
+        (save_root / "storage" / "meta.bin").write_bytes(b"xyz")
+        (save_root / "settings.ini").write_text("vignette=0\n", encoding="utf-8")
+        assert save_summary(save_root) == (2, 9)
+        backup_zip = Path(td) / "backup.zip"
+        assert backup_saves_to_zip(save_root, backup_zip) == 2
+        assert delete_saves(save_root) == 2
+        assert save_summary(save_root) == (0, 0)
+        assert (save_root / "settings.ini").read_text(encoding="utf-8") == "vignette=0\n"
+        assert import_saves_from_zip(backup_zip, save_root) == 2
+        assert save_summary(save_root) == (2, 9)
+        assert (save_root / "saves" / "slot1" / "save.bin").read_bytes() == b"abc123"
+        src_copy = Path(td) / "import_src" / "7952987A" / "saves" / "slot2"
+        src_copy.mkdir(parents=True, exist_ok=True)
+        (src_copy / "new.bin").write_bytes(b"hello")
+        assert import_saves_from_dir(Path(td) / "import_src", save_root) == 1
+        assert (save_root / "saves" / "slot2" / "new.bin").read_bytes() == b"hello"
         assert env["LARP_RADV_TRANSFER_QUEUE"] == "0"
         assert env["LARP_WAIT_SPIN_US"] == "50"
         assert env["LARP_PIPELINE_WAIT_MS"] == "8"
@@ -1017,6 +1260,7 @@ def run_selftest() -> int:
         assert "LARP_HUD_PLACEMENT" not in env16
         assert "LARP_HUD_SCALE" not in env16
     assert is_ultrawide_resolution("3440x1440") is True
+    assert is_ultrawide_resolution("2560x1080") is True
     assert is_ultrawide_resolution("5120x1440") is True
     assert is_ultrawide_resolution("2560x1440") is False
     assert is_ultrawide_resolution("1920x1080") is False
@@ -1073,8 +1317,8 @@ def run_selftest() -> int:
 
 
 def run_gui() -> int:
-    from PySide6.QtCore import QEasingCurve, QPointF, QProcess, QRectF, QSize, Qt, QThread, QTimer, QVariantAnimation, Signal
-    from PySide6.QtGui import QColor, QCursor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
+    from PySide6.QtCore import QEasingCurve, QPointF, QProcess, QRectF, QSize, Qt, QThread, QTimer, QUrl, QVariantAnimation, Signal
+    from PySide6.QtGui import QColor, QCursor, QDesktopServices, QFont, QIcon, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRadialGradient
     from PySide6.QtWidgets import (
         QApplication,
         QButtonGroup,
@@ -1293,6 +1537,36 @@ def run_gui() -> int:
                 path.lineTo(cx, cy + 2.5)
                 path.lineTo(cx + 4.0, cy - 2.0)
             p.drawPath(path)
+
+    class ReleaseToggle(QPushButton):
+        """Font-independent chevron for expanding a release's notes."""
+
+        def __init__(self, expanded: bool) -> None:
+            super().__init__()
+            self.expanded = expanded
+            self.setObjectName("releaseToggle")
+            self.setFixedSize(36, 36)
+            self.setAccessibleName("Show or hide changelog")
+            self.setToolTip("Show or hide changelog")
+
+        def paintEvent(self, event: object) -> None:
+            super().paintEvent(event)
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            pen = QPen(QColor("#ff9ab6"), 2)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            path = QPainterPath()
+            if self.expanded:
+                path.moveTo(13, 20)
+                path.lineTo(18, 15)
+                path.lineTo(23, 20)
+            else:
+                path.moveTo(13, 16)
+                path.lineTo(18, 21)
+                path.lineTo(23, 16)
+            painter.drawPath(path)
 
     class PlayStopButton(QPushButton):
         """Animated PLAY <-> STOP button using the launcher's neon pink/amber palette.
@@ -1639,6 +1913,18 @@ def run_gui() -> int:
             for index in range(len(self.columns)):
                 self.grid.setColumnStretch(index, 1 if index < count else 0)
 
+    class ReleaseListWorker(QThread):
+        loaded = Signal(list)
+        failed = Signal(str)
+
+        def run(self) -> None:
+            try:
+                import updater
+
+                self.loaded.emit(updater.all_releases())
+            except Exception as exc:
+                self.failed.emit(str(exc))
+
     class UpdateCheckWorker(QThread):
         found = Signal(dict)
         failed = Signal(str)
@@ -1723,7 +2009,7 @@ def run_gui() -> int:
             self.nav_group = QButtonGroup(self)
             self.nav_group.setExclusive(True)
             self.stack = QStackedWidget()
-            for idx, name in enumerate(["PLAY", "SETTINGS", "LIVE OUTPUT"]):
+            for idx, name in enumerate(["PLAY", "SETTINGS", "LIVE OUTPUT", "UPDATES"]):
                 btn = QPushButton(name)
                 btn.setObjectName("nav")
                 btn.setCheckable(True)
@@ -2087,6 +2373,22 @@ def run_gui() -> int:
             self.prompts_cb.currentIndexChanged.connect(self._on_setting_changed)
             g_qual.add("Button Prompts", "In-game controller / keyboard icon style.", self.prompts_cb)
 
+            # Card: DLC & Add-ons (offline store allowlist, LARP_OWNED_DURABLES)
+            g_dlc = group(qv, "DLC & Add-ons")
+            self.dlc_cbs: dict[str, QCheckBox] = {}
+            for dlc_label, store_id in DLC_ADDONS:
+                cb = QCheckBox("Owned")
+                cb.setCursor(Qt.PointingHandCursor)
+                cb.setChecked(store_id in self.cfg.owned_durables)
+                cb.stateChanged.connect(self._on_setting_changed)
+                self.dlc_cbs[store_id] = cb
+                g_dlc.add(
+                    dlc_label,
+                    f"Report this add-on ({store_id}) as owned. Read at game start; restart before loading a save that uses it.",
+                    cb,
+                    note=f"Store ID: {store_id}  •  Applies on next launch",
+                )
+
             self._sync_contextual_visibility()
             gv.addStretch(1)
             qv.addStretch(1)
@@ -2134,6 +2436,47 @@ def run_gui() -> int:
             ph.addWidget(self.proton_cb)
             ph.addWidget(proton_browse)
             p_paths.add("Proton Build", "GE-Proton recommended (auto-selected when found); pick any build or Custom…", proton_wrap, stacked=True)
+
+            p_saves = group(lv, "Save Data")
+            saves_wrap = QWidget()
+            sh = QHBoxLayout(saves_wrap)
+            sh.setContentsMargins(0, 0, 0, 0)
+            sh.setSpacing(8)
+            self.save_backup_btn = QPushButton("Backup (.zip)…")
+            self.save_backup_btn.setObjectName("ghost")
+            self.save_backup_btn.setToolTip("Archive saves/ and storage/ to a .zip file in a folder you choose.")
+            self.save_backup_btn.clicked.connect(self._backup_saves)
+            self.save_import_zip_btn = QPushButton("Import .zip…")
+            self.save_import_zip_btn.setObjectName("ghost")
+            self.save_import_zip_btn.setToolTip("Import saves/ and storage/ from a backup .zip (keeps settings.ini untouched).")
+            self.save_import_zip_btn.clicked.connect(self._import_saves_zip)
+            self.save_import_dir_btn = QPushButton("Import Folder…")
+            self.save_import_dir_btn.setObjectName("ghost")
+            self.save_import_dir_btn.setToolTip("Import saves/ and storage/ from an existing folder (keeps settings.ini untouched).")
+            self.save_import_dir_btn.clicked.connect(self._import_saves_dir)
+            self.save_open_btn = QPushButton("Open Folder")
+            self.save_open_btn.setObjectName("ghost")
+            self.save_open_btn.setToolTip("Open the save data directory in your file manager.")
+            self.save_open_btn.clicked.connect(self._open_saves_dir)
+            self.save_delete_btn = QPushButton("Delete…")
+            self.save_delete_btn.setObjectName("ghost")
+            self.save_delete_btn.setToolTip("Delete saves/ and storage/ after confirmation (keeps settings.ini untouched).")
+            self.save_delete_btn.clicked.connect(self._delete_saves)
+            sh.addWidget(self.save_open_btn)
+            sh.addWidget(self.save_backup_btn)
+            sh.addWidget(self.save_import_zip_btn)
+            sh.addWidget(self.save_import_dir_btn)
+            sh.addWidget(self.save_delete_btn)
+            sh.addStretch(1)
+            self.save_info_lbl = label("", "sub")
+            self.save_info_lbl.setWordWrap(True)
+            saves_box = QWidget()
+            sv = QVBoxLayout(saves_box)
+            sv.setContentsMargins(0, 0, 0, 0)
+            sv.setSpacing(6)
+            sv.addWidget(self.save_info_lbl)
+            sv.addWidget(saves_wrap)
+            p_saves.add("Save Files", "Backup, import, or delete your saves/ and storage/ folders (settings.ini is never overwritten).", saves_box, stacked=True)
 
             # System wrappers (only shown for tools detected on PATH)
             import shutil
@@ -2243,6 +2586,57 @@ def run_gui() -> int:
             output_layout.addLayout(output_actions)
             self.stack.addWidget(output)
 
+            updates_scroll = QScrollArea()
+            updates_scroll.setWidgetResizable(True)
+            updates_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            updates_page = QWidget()
+            updates_page.setObjectName("page")
+            uv = QVBoxLayout(updates_page)
+            uv.setContentsMargins(32, 28, 32, 32)
+            uv.setSpacing(16)
+            hero = QFrame()
+            hero.setObjectName("updatesHero")
+            hero_layout = QVBoxLayout(hero)
+            hero_layout.setContentsMargins(24, 22, 24, 22)
+            hero_layout.setSpacing(6)
+            hero_layout.addWidget(label("LAUNCHER / UPDATES", "updatesEyebrow"))
+            self.updates_hero_status = label("Checking for updates…", "updatesTitle")
+            hero_layout.addWidget(self.updates_hero_status)
+            hero_layout.addWidget(label("Discover the latest release or explore previous versions.", "updatesDescription", True))
+            hero_layout.addSpacing(12)
+            hero_layout.addWidget(label("INSTALLED VERSION", "updatesEyebrow"))
+            hero_layout.addWidget(label(self.version, "updatesVersion"))
+            appimage_mode = bool(os.environ.get("APPIMAGE"))
+            mode_note = (
+                "AppImage · Updates can be installed here"
+                if appimage_mode
+                else "Running from source · Use the AppImage to switch versions here"
+            )
+            hero_layout.addWidget(label(mode_note, "updatesMode", True))
+            uv.addWidget(hero)
+            upd_bar = QHBoxLayout()
+            section = QVBoxLayout()
+            section.setSpacing(4)
+            section.addWidget(label("Available versions", "updatesSection"))
+            self.updates_status_lbl = label("Loading available versions…", "updatesStatus", True)
+            section.addWidget(self.updates_status_lbl)
+            self.updates_refresh_btn = QPushButton("Check for Updates")
+            self.updates_refresh_btn.setObjectName("ghost")
+            self.updates_refresh_btn.clicked.connect(self._load_releases)
+            upd_bar.addLayout(section, 1)
+            upd_bar.addWidget(self.updates_refresh_btn)
+            uv.addLayout(upd_bar)
+            self.updates_list_box = QWidget()
+            self.updates_list_layout = QVBoxLayout(self.updates_list_box)
+            self.updates_list_layout.setContentsMargins(0, 4, 0, 0)
+            self.updates_list_layout.setSpacing(10)
+            uv.addWidget(self.updates_list_box)
+            uv.addStretch(1)
+            updates_scroll.setWidget(updates_page)
+            self.stack.addWidget(updates_scroll)
+            self._releases_loaded = False
+            self._release_action_btns: list[QPushButton] = []
+
             footer = QFrame()
             footer.setObjectName("footer")
             footer_layout = QVBoxLayout(footer)
@@ -2258,8 +2652,14 @@ def run_gui() -> int:
             self._pending_update: dict[str, str] | None = None
             self._sync_chips()
             self._sync_setup_state()
+            self._refresh_save_summary()
             self._sync_steam_btn()
             self._check_updates()
+            self._external_running = False
+            self._session_timer = QTimer(self)
+            self._session_timer.timeout.connect(self._sync_external_session)
+            self._session_timer.start(2000)
+            self._sync_external_session()
             QTimer.singleShot(200, self._check_non_default_settings)
 
         def _check_non_default_settings(self) -> None:
@@ -2311,12 +2711,135 @@ def run_gui() -> int:
             self.status_lbl.setText(f"Restored larp-xmem defaults  •  Backup: {CONFIG_PATH.name}.bak")
 
         def _check_updates(self) -> None:
+            self._load_releases()
             if not os.environ.get("APPIMAGE") or self.version in ("", "dev"):
                 return
             self._upd_check = UpdateCheckWorker(self.version)
             self._upd_check.found.connect(self._on_update_found)
             self._upd_check.failed.connect(self._on_update_check_failed)
             self._upd_check.start()
+
+        def _load_releases(self) -> None:
+            if hasattr(self, "_rel_worker") and self._rel_worker is not None and self._rel_worker.isRunning():
+                return
+            self.updates_refresh_btn.setEnabled(False)
+            self.updates_status_lbl.setText("Fetching releases from Cloudflare R2…")
+            self.updates_hero_status.setText("Checking for updates…")
+            self._rel_worker = ReleaseListWorker()
+            self._rel_worker.loaded.connect(self._on_releases_loaded)
+            self._rel_worker.failed.connect(self._on_releases_failed)
+            self._rel_worker.start()
+
+        def _on_releases_failed(self, err: str) -> None:
+            self.updates_refresh_btn.setEnabled(True)
+            self.updates_status_lbl.setText(f"Could not load releases: {err}")
+            self.updates_hero_status.setText("Unable to check for updates")
+
+        def _clear_releases_list(self) -> None:
+            self._release_action_btns.clear()
+            while self.updates_list_layout.count():
+                item = self.updates_list_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+
+        def _on_releases_loaded(self, releases: list[dict[str, str]]) -> None:
+            import updater
+
+            self._releases_loaded = True
+            self.updates_refresh_btn.setEnabled(True)
+            self._clear_releases_list()
+            if not releases:
+                self.updates_hero_status.setText("No releases available")
+                self.updates_status_lbl.setText("No published releases found.")
+                return
+            latest_ver = releases[0]["version"]
+            if updater.is_newer(self.version, latest_ver):
+                self.updates_hero_status.setText("Update available")
+                self.updates_status_lbl.setText(f"Update available: {latest_ver}  •  {len(releases)} versions listed")
+                if self.stack.currentIndex() != 3:
+                    btn = self.nav_group.button(3)
+                    if btn:
+                        btn.setText("UPDATES •")
+            else:
+                self.updates_hero_status.setText("✓  Up to Date")
+                self.updates_status_lbl.setText(f"Up to date ({latest_ver})  •  {len(releases)} versions available")
+            for idx, rel in enumerate(releases):
+                card = self._make_release_card(rel, is_latest=(idx == 0), expanded=(idx == 0))
+                self.updates_list_layout.addWidget(card)
+
+        def _make_release_card(self, rel: dict[str, str], is_latest: bool, expanded: bool) -> QFrame:
+            import updater
+
+            ver = rel["version"]
+            notes = rel.get("notes") or "No changelog available."
+            is_installed = self.version == ver
+            is_newer = updater.is_newer(self.version, ver)
+            is_older = updater.is_older(self.version, ver)
+            appimage = os.environ.get("APPIMAGE", "")
+
+            card = QFrame()
+            card.setObjectName("releaseCard")
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(18, 16, 18, 16)
+            cv.setSpacing(8)
+
+            hdr = QHBoxLayout()
+            hdr.setSpacing(10)
+            toggle_btn = ReleaseToggle(expanded)
+            title_lbl = label(f"freaky-larp {ver}", "releaseTitle")
+            badges: list[str] = []
+            if is_latest:
+                badges.append("LATEST")
+            if is_installed:
+                badges.append("INSTALLED")
+            elif is_older:
+                badges.append("OLDER")
+            badge_lbl = label("  •  ".join(badges), "releaseBadge")
+
+            action_btn = QPushButton()
+            action_btn.setObjectName("releaseAction")
+            if is_installed:
+                action_btn.setText("Installed")
+                action_btn.setEnabled(False)
+            elif is_newer:
+                action_btn.setText(f"Update to {ver}")
+                action_btn.setEnabled(bool(appimage))
+                if not appimage:
+                    action_btn.setToolTip("Run the AppImage to install updates in-app.")
+                action_btn.clicked.connect(lambda _c=False, r=rel: self._install_release(r, downgrade=False))
+            else:
+                action_btn.setText(f"Switch to {ver}…")
+                action_btn.setEnabled(bool(appimage))
+                if not appimage:
+                    action_btn.setToolTip("Run the AppImage to switch versions in-app.")
+                else:
+                    action_btn.setToolTip("Not recommended: older builds may lack fixes or cache/save compatibility.")
+                action_btn.clicked.connect(lambda _c=False, r=rel: self._install_release(r, downgrade=True))
+            if not is_installed and appimage:
+                self._release_action_btns.append(action_btn)
+
+            hdr.addWidget(toggle_btn)
+            hdr.addWidget(title_lbl)
+            hdr.addWidget(badge_lbl, 1)
+            hdr.addWidget(action_btn)
+            cv.addLayout(hdr)
+
+            body = QLabel(notes)
+            body.setWordWrap(True)
+            body.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            body.setObjectName("releaseNotes")
+            body.setVisible(expanded)
+            cv.addWidget(body)
+
+            def _toggle() -> None:
+                vis = not body.isVisible()
+                body.setVisible(vis)
+                toggle_btn.expanded = vis
+                toggle_btn.update()
+
+            toggle_btn.clicked.connect(_toggle)
+            return card
 
         def _on_update_check_failed(self, err: str) -> None:
             self.status_lbl.setText(f"Update check failed: {err}")
@@ -2328,14 +2851,38 @@ def run_gui() -> int:
             self.status_lbl.setText(f"Update {rel['version']} available")
 
         def _install_update(self) -> None:
+            if self._pending_update:
+                self._install_release(self._pending_update, downgrade=False)
+
+        def _install_release(self, rel: dict[str, str], downgrade: bool = False) -> None:
             appimage = os.environ.get("APPIMAGE", "")
-            if not self._pending_update or not appimage:
+            if not appimage:
+                QMessageBox.information(self, "AppImage Required", "In-app version switching is only available when running the AppImage.")
                 return
+            if self._is_running():
+                QMessageBox.warning(self, "Game Running", "Stop the game before switching launcher versions.")
+                return
+            ver = rel["version"]
+            if downgrade:
+                reply = QMessageBox.warning(
+                    self,
+                    f"Switch to Older Version ({ver})?",
+                    f"Switching to an older version ({ver}) is NOT recommended.\n\n"
+                    "Older builds may be missing stability fixes, VRAM leak fixes, or shader/save compatibility updates.\n\n"
+                    f"Are you sure you want to replace your current AppImage ({self.version}) with {ver}?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
             self.update_btn.setEnabled(False)
             self.play_btn.setEnabled(False)
+            self.updates_refresh_btn.setEnabled(False)
+            for b in self._release_action_btns:
+                b.setEnabled(False)
             self.progress.setVisible(True)
-            self.status_lbl.setText(f"Downloading {self._pending_update['version']}…")
-            self._upd_install = UpdateInstallWorker(self._pending_update, appimage)
+            self.status_lbl.setText(f"Downloading {ver}…")
+            self._upd_install = UpdateInstallWorker(rel, appimage)
             self._upd_install.done.connect(self._on_update_done)
             self._upd_install.failed.connect(self._on_update_failed)
             self._upd_install.start()
@@ -2343,14 +2890,22 @@ def run_gui() -> int:
         def _on_update_done(self, ver: str) -> None:
             self.progress.setVisible(False)
             self.play_btn.setEnabled(True)
+            self.updates_refresh_btn.setEnabled(False)
             self.update_btn.setVisible(False)
-            self.status_lbl.setText(f"Updated to {ver} — restart launcher to use the new version.")
-            QMessageBox.information(self, "Update installed", f"larp-xmem {ver} was verified and installed.\n\nRestart the AppImage to launch the new version.")
+            self.updates_hero_status.setText("Restart required")
+            self.updates_status_lbl.setText(f"Version {ver} installed. Restart the launcher to use it.")
+            for b in self._release_action_btns:
+                b.setEnabled(False)
+            self.status_lbl.setText(f"Installed {ver} — restart launcher to use the new version.")
+            QMessageBox.information(self, "Version installed", f"freaky-larp {ver} was verified and installed.\n\nRestart the AppImage to launch {ver}.")
 
         def _on_update_failed(self, err: str) -> None:
             self.progress.setVisible(False)
             self.play_btn.setEnabled(True)
+            self.updates_refresh_btn.setEnabled(True)
             self.update_btn.setEnabled(True)
+            for b in self._release_action_btns:
+                b.setEnabled(True)
             self.status_lbl.setText(f"Update failed: {err}")
 
         def _sync_contextual_visibility(self) -> None:
@@ -2511,6 +3066,7 @@ def run_gui() -> int:
 
         def _on_home_changed(self, _text: str) -> None:
             self._sync_setup_state()
+            self._refresh_save_summary()
             if getattr(self, "_ready_for_autosave", False):
                 values = read_title_settings(self.home_edit.text().strip() or self.cfg.larp_home)
                 for key, control in self.rt_sliders.items():
@@ -2539,6 +3095,10 @@ def run_gui() -> int:
                 button.setChecked(True)
                 if idx == 2:
                     button.setText("LIVE OUTPUT")
+                elif idx == 3:
+                    button.setText("UPDATES")
+                    if not getattr(self, "_releases_loaded", False):
+                        self._load_releases()
             self.bg.set_dim(0.0 if idx == 0 else 0.65)
 
         def _sync_chips(self) -> None:
@@ -2592,6 +3152,150 @@ def run_gui() -> int:
             if path:
                 self.game_edit.setText(path)
 
+        def _save_root(self) -> Path:
+            home = self.home_edit.text().strip() or self.cfg.larp_home
+            return resolve_save_root(home)
+
+        def _refresh_save_summary(self) -> None:
+            root = self._save_root()
+            count, total_bytes = save_summary(root)
+            if count > 0:
+                self.save_info_lbl.setText(f"{count} files ({format_bytes(total_bytes)}) in {root}")
+            else:
+                self.save_info_lbl.setText(f"No save files yet in {root}")
+            self.save_backup_btn.setEnabled(count > 0)
+            self.save_delete_btn.setEnabled(count > 0)
+
+        def _guard_saves_while_running(self) -> bool:
+            if self._is_running():
+                QMessageBox.warning(self, "Game Running", "Stop the game before modifying save files.")
+                return True
+            return False
+
+        def _open_saves_dir(self) -> None:
+            root = self._save_root()
+            target = root if root.is_dir() else root.parent
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.critical(self, "Open Folder Failed", str(exc))
+                return
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+                import subprocess
+
+                try:
+                    subprocess.Popen(["xdg-open", str(target)], start_new_session=True)
+                except OSError as exc:
+                    QMessageBox.critical(self, "Open Folder Failed", f"Could not open {target}:\n{exc}")
+
+        def _backup_saves(self) -> None:
+            if self._guard_saves_while_running():
+                return
+            root = self._save_root()
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            default_name = str(Path.home() / f"freaky-larp-saves-{stamp}.zip")
+            dest, _ = QFileDialog.getSaveFileName(
+                self, "Backup Save Files to Zip", default_name, "Zip Archives (*.zip);;All Files (*)"
+            )
+            if not dest:
+                return
+            dest_path = Path(dest)
+            if dest_path.suffix.lower() != ".zip":
+                dest_path = dest_path.with_suffix(".zip")
+            try:
+                count = backup_saves_to_zip(root, dest_path)
+            except Exception as exc:
+                QMessageBox.critical(self, "Backup Failed", str(exc))
+                return
+            self.status_lbl.setText(f"Backed up {count} save files to {dest_path.name}")
+            QMessageBox.information(self, "Backup Complete", f"Backed up {count} save files to:\n{dest_path}")
+
+        def _import_saves_zip(self) -> None:
+            if self._guard_saves_while_running():
+                return
+            src, _ = QFileDialog.getOpenFileName(
+                self, "Import Save Files from Zip", str(Path.home()), "Zip Archives (*.zip);;All Files (*)"
+            )
+            if not src:
+                return
+            root = self._save_root()
+            existing, _ = save_summary(root)
+            if existing > 0:
+                reply = QMessageBox.question(
+                    self,
+                    "Replace Existing Saves?",
+                    f"Import saves from {Path(src).name} into:\n{root}\n\n"
+                    f"Existing save files ({existing}) in replaced folders will be overwritten (settings.ini is kept).",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            try:
+                count = import_saves_from_zip(Path(src), root)
+            except Exception as exc:
+                QMessageBox.critical(self, "Import Failed", str(exc))
+                return
+            self._refresh_save_summary()
+            self.status_lbl.setText(f"Imported {count} save files from {Path(src).name}")
+            QMessageBox.information(self, "Import Complete", f"Imported {count} save files into:\n{root}")
+
+        def _import_saves_dir(self) -> None:
+            if self._guard_saves_while_running():
+                return
+            folder = QFileDialog.getExistingDirectory(
+                self, "Select Folder Containing saves / storage", str(Path.home())
+            )
+            if not folder:
+                return
+            root = self._save_root()
+            existing, _ = save_summary(root)
+            if existing > 0:
+                reply = QMessageBox.question(
+                    self,
+                    "Replace Existing Saves?",
+                    f"Import saves from:\n{folder}\ninto:\n{root}\n\n"
+                    f"Existing save files ({existing}) in replaced folders will be overwritten (settings.ini is kept).",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+            try:
+                count = import_saves_from_dir(Path(folder), root)
+            except Exception as exc:
+                QMessageBox.critical(self, "Import Failed", str(exc))
+                return
+            self._refresh_save_summary()
+            self.status_lbl.setText(f"Imported {count} save files")
+            QMessageBox.information(self, "Import Complete", f"Imported {count} save files into:\n{root}")
+
+        def _delete_saves(self) -> None:
+            if self._guard_saves_while_running():
+                return
+            root = self._save_root()
+            count, total_bytes = save_summary(root)
+            if count == 0:
+                self._refresh_save_summary()
+                return
+            reply = QMessageBox.warning(
+                self,
+                "Delete Save Files?",
+                f"Permanently delete {count} save files ({format_bytes(total_bytes)}) from:\n{root}\n\n"
+                "Your settings.ini will be kept. Consider backing up to a .zip first.",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            try:
+                removed = delete_saves(root)
+            except Exception as exc:
+                QMessageBox.critical(self, "Delete Failed", str(exc))
+                return
+            self._refresh_save_summary()
+            self.status_lbl.setText(f"Deleted {removed} save files")
+
         def _collect_cfg(self) -> LauncherConfig:
             self.cfg.game_exe = self.game_edit.text().strip()
             self.cfg.larp_home = self.home_edit.text().strip()
@@ -2621,6 +3325,10 @@ def run_gui() -> int:
             self.cfg.texture_detail = self.tex_cb.currentText().strip()
             self.cfg.stream_budget = self.budget_cb.currentText().strip()
             self.cfg.prompts = str(self.prompts_cb.currentData() or "auto")
+            # Keep any extra IDs set by hand; the named add-ons follow their boxes.
+            durables = [i for i in self.cfg.owned_durables if i not in self.dlc_cbs]
+            durables += [i for i, cb in self.dlc_cbs.items() if cb.isChecked()]
+            self.cfg.owned_durables = durables
             if self.mangohud_cb is not None:
                 self.cfg.mangohud = self.mangohud_cb.isChecked()
             if self.gamemode_cb is not None:
@@ -2635,7 +3343,22 @@ def run_gui() -> int:
             return self.cfg
 
         def _is_running(self) -> bool:
-            return self.proc is not None and self.proc.state() != QProcess.NotRunning
+            return (self.proc is not None and self.proc.state() != QProcess.NotRunning) or bool(running_larp_processes())
+
+        def _sync_external_session(self) -> None:
+            if self.proc is not None and self.proc.state() != QProcess.NotRunning or self._stopping:
+                return
+            running = bool(running_larp_processes())
+            if running == self._external_running:
+                return
+            self._external_running = running
+            self.play_btn.set_running(running)
+            self.setup_btn.setEnabled(not running)
+            self.repair_btn.setEnabled(not running)
+            self.status_lbl.setText("Game running" if running else "Game stopped")
+            if not running:
+                self._sync_setup_state()
+                self._refresh_save_summary()
 
         def _on_play_clicked(self) -> None:
             if self._is_running():
@@ -2709,17 +3432,27 @@ def run_gui() -> int:
 
         def _stop(self) -> None:
             self._launch_after_setup = False
-            if self._is_running() and self.proc is not None and not self._stopping:
-                self._stopping = True
-                self._stop_tree = process_tree(self.proc.processId())
-                if self._stop_tree:
-                    signal_process_tree(self._stop_tree, signal.SIGTERM)
-                else:
-                    self.proc.terminate()
-                self.status_lbl.setText("Stopping…")
-                self.play_btn.setEnabled(False)
-                self.log_view.appendPlainText("Stopping the game and its launcher processes…")
-                QTimer.singleShot(3000, self._finish_stop)
+            if self._stopping:
+                return
+            owned = self.proc is not None and self.proc.state() != QProcess.NotRunning
+            roots = [(self.proc.processId(), None)] if owned else running_larp_processes()
+            if not roots:
+                self._sync_external_session()
+                return
+            self._stopping = True
+            self._stop_tree = []
+            for pid, start in roots:
+                tree = process_tree(pid)
+                if tree and (start is None or tree[0][1] == start):
+                    self._stop_tree.extend(tree)
+            if self._stop_tree:
+                signal_process_tree(self._stop_tree, signal.SIGTERM)
+            elif owned:
+                self.proc.terminate()
+            self.status_lbl.setText("Stopping…")
+            self.play_btn.setEnabled(False)
+            self.log_view.appendPlainText("Stopping the game and its launcher processes…")
+            QTimer.singleShot(3000, self._finish_stop)
 
         def _finish_stop(self) -> None:
             signal_process_tree(self._stop_tree, signal.SIGKILL)
@@ -2729,8 +3462,11 @@ def run_gui() -> int:
                 code, self._stopped_exit_code = self._stopped_exit_code, None
                 self._on_finished(code)
                 self.status_lbl.setText("Stopped")
-            elif self._is_running() and self.proc is not None:
+            elif self.proc is not None and self.proc.state() != QProcess.NotRunning:
                 self.proc.kill()
+            else:
+                self.play_btn.setEnabled(True)
+                self._sync_external_session()
 
         def _on_output(self) -> None:
             if self.proc:
@@ -2770,6 +3506,7 @@ def run_gui() -> int:
             self.setup_btn.setEnabled(True)
             self.repair_btn.setEnabled(True)
             self._sync_setup_state()
+            self._refresh_save_summary()
             if code != 0:
                 self.status_lbl.setText(f"Exited with code {code} — see Live Output for details")
 

@@ -1,0 +1,121 @@
+# Run manually from Build > Pipelines. Set RELEASE_TAG to publish a GitLab release.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web"'
+    - if: '$CI_PIPELINE_SOURCE == "api"'
+
+stages: [build, package, release]
+
+variables:
+  DEBIAN_FRONTEND: noninteractive
+  RELEASE_TAG:
+    value: ""
+    description: "Existing tag at this commit; leave empty for an artifact-only build."
+  RELEASE_NOTES:
+    value: ""
+    description: "Release notes for the launcher and GitLab release (required when publishing)."
+
+build_appimage_input:
+  stage: build
+  image: ubuntu:26.04
+  variables:
+    CARGO_HOME: "$CI_PROJECT_DIR/.ci-cache/cargo"
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.ci-cache/pip-build"
+    XWIN_CACHE_DIR: "$CI_PROJECT_DIR/.ci-cache/xwin"
+  cache:
+    - key:
+        prefix: "appimage-rust-ubuntu-26-v1"
+        files: [Cargo.lock, rust-toolchain.toml]
+      paths:
+        - .ci-cache/cargo/bin/cargo-xwin
+        - .ci-cache/cargo/registry/
+        - .ci-cache/cargo/git/
+        - .ci-cache/xwin/
+        - target/
+    - key: "appimage-pip-ubuntu-26-v1"
+      paths: [.ci-cache/pip-build/]
+  script:
+    - apt-get update && apt-get install -y git ca-certificates clang lld llvm python3-pip python3-venv libfuse2t64 patchelf curl unzip cabextract librsvg2-bin appstream openssl build-essential pkg-config
+    - |
+      if [ -n "${RELEASE_TAG:-}" ]; then
+        git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+        test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
+      fi
+    - command -v clang-cl || ln -sf "$(command -v clang)" /usr/local/bin/clang-cl
+    - |
+      python3 -m venv /tmp/venv
+      /tmp/venv/bin/pip install pyinstaller PySide6-Essentials Pillow 'umu-launcher[cli] @ git+https://github.com/Open-Wine-Components/umu-launcher.git@cf3d1b107147480c447ffbfb3f789dc74335074c'
+      export PATH="/tmp/venv/bin:$PATH"
+      mkdir -p /tmp/dxc
+      python3 -c 'import json,urllib.request; r=urllib.request.Request("https://api.github.com/repos/microsoft/DirectXShaderCompiler/releases/latest", headers={"User-Agent":"larp-gitlab-ci"}); a=json.load(urllib.request.urlopen(r))["assets"]; print(next(x["browser_download_url"] for x in a if x["name"].startswith("linux_dxc_") and x["name"].endswith(".tar.gz")))' > /tmp/dxc-url
+      curl -fL --retry 3 "$(cat /tmp/dxc-url)" -o /tmp/dxc.tar.gz
+      tar -xzf /tmp/dxc.tar.gz -C /tmp/dxc
+      export PATH="/tmp/dxc/bin:$PATH"
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-msvc
+      export PATH="$CARGO_HOME/bin:$PATH"
+      command -v cargo-xwin || cargo install cargo-xwin --locked
+      bash -n linux/*.sh linux/appimage/*.sh
+      bash linux/tests/proton-selection.sh
+      appstreamcli validate --no-net linux/appimage/io.github.DekompileDisDih.larp_xmem.appdata.xml
+      cargo test --locked -p larp-recomp -p larp-formats -p larp-core -p larp-pe
+      python3 linux/launcher/larp_launcher.py --selftest
+      python3 linux/launcher/tests/test_updater.py
+      python3 linux/launcher/tests/test_system_certificates.py
+      python3 linux/launcher/tests/test_https_certificates.py
+      python3 linux/launcher/tests/test_process_tree.py
+      python3 linux/appimage/tests/test_umu_entry.py
+      ./linux/build.sh
+      test -f target/x86_64-pc-windows-msvc/release/larp.exe
+      test -d target/shader-replace
+  artifacts:
+    paths:
+      - target/x86_64-pc-windows-msvc/release/larp.exe
+      - target/shader-replace/
+
+package_appimage:
+  stage: package
+  image: ubuntu:22.04
+  variables:
+    PIP_CACHE_DIR: "$CI_PROJECT_DIR/.ci-cache/pip-package"
+  cache:
+    key: "appimage-pip-ubuntu-22-v1"
+    paths: [.ci-cache/pip-package/]
+  needs: [build_appimage_input]
+  script:
+    - apt-get update && apt-get install -y ca-certificates git curl python3-venv libpython3.10 patchelf cabextract librsvg2-bin libfuse2 binutils file libdbus-1-3 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xfixes0 libxcb-shape0 libxcb-sync1 libxcb-xkb1 libx11-xcb1 libegl1 libgl1 libfontconfig1 libfreetype6 xvfb xauth
+    - python3 -m venv /tmp/venv
+    - /tmp/venv/bin/pip install pyinstaller PySide6-Essentials Pillow 'umu-launcher[cli] @ git+https://github.com/Open-Wine-Components/umu-launcher.git@cf3d1b107147480c447ffbfb3f789dc74335074c'
+    - xvfb-run -a env QT_QPA_PLATFORM=xcb /tmp/venv/bin/python3 linux/launcher/tests/gui_regression.py
+    - |
+      export PATH="/tmp/venv/bin:$PATH" OUTPUT_DIR="$CI_PROJECT_DIR/output" APPIMAGETOOL=/tmp/appimagetool
+      export LARP_VERSION="${RELEASE_TAG:-$CI_COMMIT_SHA}" APPIMAGE_EXTRACT_AND_RUN=1
+      curl -fL --retry 3 -o "$APPIMAGETOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+      chmod +x "$APPIMAGETOOL" linux/appimage/build.sh
+      ./linux/appimage/build.sh
+      test -n "$(ls -A output)"
+  artifacts:
+    paths: [output/]
+
+publish_release:
+  stage: release
+  image: python:3.12-slim
+  needs: [package_appimage]
+  rules:
+    - if: '$RELEASE_TAG'
+  script:
+    - test -n "$RELEASE_NOTES" || (echo "RELEASE_NOTES is required" >&2; exit 1)
+    - python3 linux/ci/gitlab_release.py
+
+publish_r2:
+  stage: release
+  image: node:22-bookworm
+  needs: [package_appimage]
+  resource_group: r2-release-manifest
+  rules:
+    - if: '$RELEASE_TAG'
+  script:
+    - test -n "$RELEASE_NOTES" || (echo "RELEASE_NOTES is required" >&2; exit 1)
+    - test -n "${CLOUDFLARE_API_TOKEN:-}" || (echo "CLOUDFLARE_API_TOKEN is required" >&2; exit 1)
+    - apt-get update && apt-get install -y python3 curl
+    - npm install --global cf
+    - bash linux/appimage/release-r2.sh "$RELEASE_TAG" output/LarpXmem-x86_64.AppImage

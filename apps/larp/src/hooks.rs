@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -160,19 +160,26 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 
 /// Whether the title is in its mode without an audio output, as the last
 /// [`audio_output_mode`] saw it.
-static AUDIO_NO_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static AUDIO_NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
+fn should_report_audio_change(last: &AtomicBool, no_output: bool, ending: bool) -> bool {
+    let was = last.swap(no_output, Ordering::Relaxed);
+    was != no_output && !ending
+}
 
 /// Entered at `aud_engine_set_no_output_q(engine, on)`: says when the title
 /// gives up on an audio output, and when it has one again after that.
 unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
     // SAFETY: the thunk passes its saved registers.
     let on = unsafe { (*regs).rdx } & 0xFF != 0;
-    let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if !should_report_audio_change(&AUDIO_NO_OUTPUT, on, larp_hle::modules::lifecycle::title_ending()) {
+        return;
+    }
+    if on {
         tracing::warn!(
             "audio: the title found no audio output it could use and runs without sound (it may stay silent until the playback device changes or the game restarts)"
         );
-    } else if !on && was {
+    } else {
         tracing::info!("audio: the title has an output again");
     }
 }
@@ -460,13 +467,35 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -3043,7 +3072,8 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fence_reached, map_upscaler_mode};
+    use super::{fence_reached, map_upscaler_mode, should_report_audio_change};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
@@ -3051,6 +3081,19 @@ mod tests {
         assert!(!fence_reached(41, 42));
         assert!(fence_reached(1, u64::MAX - 1));
         assert!(!fence_reached(0x0080_0000_0000_0000, 0));
+    }
+
+    #[test]
+    fn audio_output_changes_during_play_are_reported_once_and_shutdown_is_quiet() {
+        let no_output = AtomicBool::new(false);
+        assert!(!should_report_audio_change(&no_output, false, false));
+        assert!(should_report_audio_change(&no_output, true, false));
+        assert!(!should_report_audio_change(&no_output, true, false));
+        assert!(should_report_audio_change(&no_output, false, false));
+        assert!(!should_report_audio_change(&no_output, true, true));
+
+        let already_silent = AtomicBool::new(true);
+        assert!(!should_report_audio_change(&already_silent, false, true));
     }
 
     #[test]

@@ -31,29 +31,39 @@ def parse_version(tag: str) -> tuple[int, ...] | None:
     return tuple(values)
 
 
-def latest() -> dict[str, str]:
+def all_releases() -> list[dict[str, str]]:
     releases = json.loads(fetch(API))
     if not isinstance(releases, list):
         raise ValueError("Invalid release response")
-    best: dict[str, str] | None = None
-    best_version: tuple[int, ...] | None = None
+    found: list[tuple[tuple[int, ...], dict[str, str]]] = []
+    seen: set[str] = set()
     for release in releases:
-        if release.get("draft") or release.get("prerelease"):
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
             continue
-        version = parse_version(release.get("tag_name", ""))
-        if version is None or (best_version is not None and version <= best_version):
+        tag = release.get("tag_name", "")
+        version = parse_version(tag)
+        if version is None or tag in seen:
             continue
-        assets = {asset["name"]: asset for asset in release.get("assets", [])}
+        assets = {asset["name"]: asset for asset in release.get("assets", []) if isinstance(asset, dict) and "name" in asset}
         if ASSET in assets and ASSET + ".sha256" in assets:
-            best = {
-                "version": release["tag_name"],
-                "notes": release.get("body") or "No release notes.",
-                "url": assets[ASSET]["browser_download_url"],
-                "checksum_url": assets[ASSET + ".sha256"]["browser_download_url"],
-            }
-            best_version = version
-    if best is not None:
-        return best
+            seen.add(tag)
+            found.append((
+                version,
+                {
+                    "version": tag,
+                    "notes": release.get("body") or "No release notes.",
+                    "url": assets[ASSET]["browser_download_url"],
+                    "checksum_url": assets[ASSET + ".sha256"]["browser_download_url"],
+                },
+            ))
+    found.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in found]
+
+
+def latest() -> dict[str, str]:
+    releases = all_releases()
+    if releases:
+        return releases[0]
     raise ValueError("No published release contains an AppImage and checksum.")
 
 
@@ -63,6 +73,15 @@ def is_newer(current: str, remote: str) -> bool:
     cur_v, rem_v = parse_version(current), parse_version(remote)
     if cur_v is not None and rem_v is not None:
         return rem_v > cur_v
+    return False
+
+
+def is_older(current: str, remote: str) -> bool:
+    if not remote or current in ("", "dev") or current == remote:
+        return False
+    cur_v, rem_v = parse_version(current), parse_version(remote)
+    if cur_v is not None and rem_v is not None:
+        return rem_v < cur_v
     return False
 
 

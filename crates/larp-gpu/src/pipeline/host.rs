@@ -417,6 +417,10 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// Stage 0 of a mesh-as-compute fallback pipeline (`Shader::mesh_fallback`).
     pub(crate) mesh_fallback: bool,
+    /// The root parameter of the table its static samplers are read through,
+    /// and the list's first slot in host sampler heaps
+    /// (`crate::descriptor::host::sampler_list`).
+    pub(crate) sampler_table: Option<(u32, u32)>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -768,6 +772,9 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // Each stage's static samplers (stage, visibility, samplers): a table
+        // or static samplers, chosen once the other parameters are known.
+        let mut stage_samplers = Vec::new();
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places = Vec::new();
@@ -787,6 +794,7 @@ impl HostPipeline {
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 mesh_fallback: is_fb,
+                sampler_table: None,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -881,9 +889,9 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
+            let mut these = Vec::new();
             for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                these.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
@@ -898,6 +906,9 @@ impl HostPipeline {
                     RegisterSpace: SAMPLER_SPACE + shift,
                     ShaderVisibility: visibility,
                 });
+            }
+            if !these.is_empty() {
+                stage_samplers.push((bound.len(), visibility, shift, these, t.static_samplers.as_slice()));
             }
             bound.push(stage);
         }
@@ -933,6 +944,48 @@ impl HostPipeline {
                 });
             }
             mesh_out = Some((outputs, inputs));
+        }
+        // Static samplers are read through a table at their list in the host
+        // sampler heap (`crate::descriptor::host::SAMPLER_LISTS_BASE`: under
+        // vkd3d-proton's descriptor heap a static sampler's address is
+        // compiled into the pipeline anew in each run, so the driver's cache
+        // never serves it), one root dword a stage, so where the 64 are
+        // taken (or the lists' slots are) they stay static samplers.
+        let cost: u32 = params
+            .iter()
+            .map(|p| match p.ParameterType {
+                // SAFETY: the union's member of that parameter type.
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            })
+            .sum();
+        let tables = !stage_samplers.is_empty()
+            && crate::descriptor::host::sampler_lists_wanted()
+            && cost + stage_samplers.len() as u32 <= 64;
+        for (at_stage, visibility, shift, these, raw_samplers) in stage_samplers {
+            let Some(at) = tables.then(|| crate::descriptor::host::sampler_list(&these)).flatten() else {
+                places.extend(super::samplers::places(&host.device, raw_samplers));
+                samplers.extend(these);
+                continue;
+            };
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                NumDescriptors: these.len() as u32,
+                BaseShaderRegister: 0,
+                RegisterSpace: SAMPLER_SPACE + shift,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            bound[at_stage].sampler_table = Some((params.len() as u32, at));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                },
+                ShaderVisibility: visibility,
+            });
         }
         let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some() || mesh_fb.is_some()) {
             Ok(root) => root,

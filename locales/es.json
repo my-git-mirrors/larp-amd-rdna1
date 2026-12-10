@@ -301,9 +301,9 @@
     "setting.hair_gpu_memory_budget.label": "Memoria para el pelo",
     "setting.hair_simulation_quality.about": "Calidad de la simulación del pelo.",
     "setting.hair_simulation_quality.label": "Calidad de simulación del pelo",
-    "setting.hud_placement.about": "Posición del HUD en salida ultrapanorámica nativa: centrado o en los bordes de la pantalla. Con el HUD ultrapanorámico desactivado, solo mueve el radar.",
+    "setting.hud_placement.about": "Posición experimental del radar en salida ultrapanorámica nativa.",
     "setting.hud_placement.label": "Posición del HUD",
-    "setting.hud_scale.about": "Tamaño del HUD en salida ultrapanorámica nativa. Con el HUD ultrapanorámico desactivado, solo cambia el tamaño del radar, anclado abajo a la izquierda.",
+    "setting.hud_scale.about": "Tamaño experimental del radar, anclado abajo a la izquierda.",
     "setting.hud_scale.label": "Escala del HUD",
     "setting.imposter_quality.about": "Calidad de los impostores (sustitutos planos de objetos lejanos).",
     "setting.imposter_quality.label": "Calidad de impostores",
@@ -526,6 +526,8 @@
     "setting.fov_third_on_foot.about": "Amplitud de la vista detrás del personaje a pie, en grados horizontales a 16:9. El valor predeterminado es el del juego. Solo versión 1.0.2.1. La cifra es exacta en la vista normal del juego; donde su cámara es más abierta o más cerrada, el resultado también lo es.",
     "setting.fov_third_on_foot.label": "FOV: tercera persona, a pie",
     "setting.fov_third_vehicle.about": "Amplitud de la vista detrás de tu vehículo, en grados horizontales a 16:9. El valor predeterminado es el del juego. Solo versión 1.0.2.1. La cifra es exacta en la vista normal del juego; donde su cámara es más abierta o más cerrada, el resultado también lo es.",
-    "setting.fov_third_vehicle.label": "FOV: tercera persona, vehículo"
+    "setting.fov_third_vehicle.label": "FOV: tercera persona, vehículo",
+    "menu.choice.custom": "personalizado",
+    "menu.choice.special": "especial"
   }
 }

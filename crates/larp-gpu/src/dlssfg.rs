@@ -2991,6 +2991,9 @@ pub(crate) struct ForStreamline {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     projection: StreamlineProjection,
+    /// Raw title plane order `[near, far]` (inverted when `depth_inverted`),
+    /// matching FidelityFX `PrepareV2` (`fsrfg.rs`).
+    planes: [f32; 2],
     /// The title's camera of the frame and of the frame before it, when the
     /// viewport record is the camera of the dispatch (#3838).
     camera: Option<StreamlineCamera>,
@@ -3022,8 +3025,8 @@ impl ForStreamline {
         let cam = self.camera.as_ref()?;
         Some(FsrCameraInputs {
             axes: cam.view.axes(),
-            near: self.projection.near,
-            far: self.projection.far,
+            near: self.planes[0],
+            far: self.planes[1],
             fov: self.projection.fov,
             jitter: self.jitter,
             reset: self.reset,
@@ -3249,6 +3252,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         render: inputs.render,
         vectors_size: inputs.vectors_size,
         projection,
+        planes: inputs.planes,
         camera,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,

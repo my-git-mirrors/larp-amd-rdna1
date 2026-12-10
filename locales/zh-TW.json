@@ -302,9 +302,9 @@
     "setting.hair_gpu_memory_budget.label": "毛髮記憶體預算",
     "setting.hair_simulation_quality.about": "毛髮物理模擬品質。",
     "setting.hair_simulation_quality.label": "毛髮模擬品質",
-    "setting.hud_placement.about": "原生超寬螢幕輸出時的 HUD 位置：置中或位於螢幕邊緣。關閉超寬螢幕 HUD 時，僅移動雷達。",
+    "setting.hud_placement.about": "原生超寬螢幕輸出時的實驗性雷達位置。",
     "setting.hud_placement.label": "HUD 位置",
-    "setting.hud_scale.about": "原生超寬螢幕輸出時的 HUD 尺寸。關閉超寬螢幕 HUD 時，僅調整錨定於左下角的雷達尺寸。",
+    "setting.hud_scale.about": "錨定於左下角的實驗性雷達尺寸。",
     "setting.hud_scale.label": "HUD 縮放",
     "setting.imposter_quality.about": "遠景平面替代體（Imposter）的品質。",
     "setting.imposter_quality.label": "遠景替代體品質",
@@ -527,6 +527,8 @@
     "setting.fov_third_on_foot.about": "步行時角色身後視角的寬度（16:9 下的水平角度）。預設值為遊戲原值。僅限遊戲版本 1.0.2.1。此數值對應遊戲的一般視角；遊戲鏡頭本身較寬或較窄時，實際視角也隨之變化。",
     "setting.fov_third_on_foot.label": "視野：第三人稱，步行",
     "setting.fov_third_vehicle.about": "所乘載具身後視角的寬度（16:9 下的水平角度）。預設值為遊戲原值。僅限遊戲版本 1.0.2.1。此數值對應遊戲的一般視角；遊戲鏡頭本身較寬或較窄時，實際視角也隨之變化。",
-    "setting.fov_third_vehicle.label": "視野：第三人稱，載具"
+    "setting.fov_third_vehicle.label": "視野：第三人稱，載具",
+    "menu.choice.custom": "自訂",
+    "menu.choice.special": "特殊"
   }
 }

@@ -45,6 +45,19 @@ class ProcessTreeTest(unittest.TestCase):
                 if child and launcher.process_stat(child):
                     os.kill(child, signal.SIGKILL)
 
+    def test_detects_only_larp_run_command(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for pid, command in [("123", b"Z:\\game\\larp.exe\0run\0game.exe\0"),
+                                 ("124", b"Z:\\game\\larp.exe\0translate\0"),
+                                 ("125", b"other.exe\0run\0")]:
+                (root / pid).mkdir()
+                (root / pid / "cmdline").write_bytes(command)
+            original_path = launcher.Path
+            with patch.object(launcher, "Path", side_effect=lambda path: root if path == "/proc" else original_path(path)), \
+                 patch.object(launcher, "process_stat", return_value=(1, 42)):
+                self.assertEqual(launcher.running_larp_processes(), [(123, 42)])
+
     def test_changed_start_time_is_not_signalled(self):
         with patch.object(launcher, "process_stat", return_value=(1, 42)), patch.object(launcher.os, "kill") as kill:
             self.assertEqual(launcher.signal_process_tree([(123, 41)], signal.SIGKILL), 0)

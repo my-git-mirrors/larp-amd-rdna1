@@ -10,6 +10,10 @@
 *.log
 *.cab
 *.msi
+*.AppImage
+*.AppImage.sha256
+/out/
+.ci-cache/
 .xwin-cache/
 linux.env
 *.local.env
@@ -19,3 +23,7 @@ linux.env
 .direnv/
 devenv.local.nix
 devenv.local.yaml
+
+# Local release helpers
+/linux/appimage/release-r2.sh
+/linux/ci/README.md

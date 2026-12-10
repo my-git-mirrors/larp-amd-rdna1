@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def exercise(app):
         win = next(w for w in QApplication.topLevelWidgets() if w.__class__.__name__ == "MainWindow")
         app.processEvents()
-        assert win.stack.count() == 3
+        assert win.stack.count() == 4
         win._switch_page(1)
         app.processEvents()
         for dropdown in (win.mon_cb, win.res_cb, win.rt_sliders["rt_dynamic_shadows"]):
@@ -111,6 +111,13 @@ with tempfile.TemporaryDirectory() as tmp:
         app.processEvents()
         assert win.nav_group.button(2).text() == "LIVE OUTPUT"
         assert win.log_view.isVisible() and win.play_btn.isVisible()
+        win.cfg.owned_durables = ["9ABC12345678"]
+        for cb in win.dlc_cbs.values():
+            cb.setChecked(True)
+        env = win._collect_cfg().to_env_dict()
+        assert env["LARP_OWNED_DURABLES"] == "9ABC12345678,9PN4LLBR8RCH,9PLVSSH8849X"
+        win.dlc_cbs["9PN4LLBR8RCH"].setChecked(False)
+        assert win._collect_cfg().owned_durables == ["9ABC12345678", "9PLVSSH8849X"]
         print("launcher GUI regression: OK")
         return 0
 

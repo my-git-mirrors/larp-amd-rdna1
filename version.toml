@@ -10,10 +10,10 @@ channel = "rt-off-freaky"
 name = "larp"
 repo = "larpcity/larp"
 version = "1.3.0"
-commit = "437167f"
+commit = "c9aa30a"
 
 [[merged]]
 name = "freaky"
 repo = "freaky-larp-group/freaky-larp"
-version = "2.0.0"
-commit = "abf32ef"
+version = "2.1.1"
+commit = "1d40a7e"

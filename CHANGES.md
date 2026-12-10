@@ -2,7 +2,7 @@
 
 This document lists the specific changes and differences on the **`rt-off-freaky`** branch of **`larp-amd-rdna1`** compared to its upstream and merged source projects:
 
-- **Merged performance base:** [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) **`2.0.0`** (commit `abf32ef`), which continues [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) **`1.6.1`** (`7312db6`) on top of **`larpcity/larp v1.3.0`** + **`release/linux-v1.2.3`** + AMD fixes.
+- **Merged performance base:** [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) **`2.1.1`** (commit `1d40a7e`), which continues [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) **`1.6.1`** (`7312db6`) on top of **`larpcity/larp v1.3.0`** (`c9aa30a`) + **`release/linux-v1.2.3`** + AMD fixes.
 - **Sibling branches:**
   - `rt-off-xmem` (based on `DekompileDisDih/larp-xmem 1.6.1`, commit `7312db6`).
   - `rt-off` (based on `iceboerg00/larp-amd amd-4.6.1`, commit `6b5c936`).
@@ -10,22 +10,26 @@ This document lists the specific changes and differences on the **`rt-off-freaky
 
 ---
 
-## 1. Upstream Changes Added by `freaky-larp 2.0.0` (Differences vs. `rt-off-xmem`)
+## 1. Upstream Changes Added by `freaky-larp 2.1.1` (Differences vs. `rt-off-xmem`)
 
-Compared to `rt-off-xmem` (`DekompileDisDih/larp-xmem 1.6.1`, `7312db6`), `rt-off-freaky` pulls in `freaky-larp 2.0.0` (`7312db6..abf32ef`):
+Compared to `rt-off-xmem` (`DekompileDisDih/larp-xmem 1.6.1`, `7312db6`), `rt-off-freaky` pulls in `freaky-larp 2.0.0 -> 2.1.1` (`7312db6..1d40a7e`):
 
-- **Command-allocator idle cap & reset-age retirement (`crates/larp-gpu/src/allocators.rs`, commit `98825fe`):**
-  - Adds `LARP_ALLOCATOR_FREE_CAP` (default `32` under Wine/Proton, `16` when `LARP_RAM_TRIM_FREE=1`, `64` on native Windows, `0` unlimited) to cap idle command allocators retained in `FREE`.
-  - Adds `LARP_ALLOCATOR_MAX_RESETS` (default `1000` under Wine/Proton, `250` when `LARP_RAM_TRIM_FREE=1`, `0` disabled on native Windows) to retire and drop command allocators periodically so RADV/vkd3d-proton command-buffer IBs ("named by no pool" VRAM) cannot grow unbounded over long sessions.
-  - Logs retired allocator counts in debug allocator stats.
-- **Exclude color render targets from Wine+AMD alias pool (`crates/larp-gpu/src/poolheap.rs`, commit `98825fe`):**
-  - Adds `LARP_ALIAS_NO_COLOR_RT` (default `true` on Wine/Proton + AMD, `false` elsewhere) to exclude `ALLOW_RENDER_TARGET` textures from the aliased heap pool, preventing RADV DCC / fast-clear metadata colored-speck artifacts across aliased color RTs while keeping aliasing active for depth targets, UAV textures, and buffers.
-- **Launcher & release mirror updates (`linux/launcher/updater.py`, `docs/release-r2-radicle.md`, commits `e7ffa29`, `6b5be13`):**
-  - Points the Linux GUI launcher updater to `freaky-larp`'s R2 release feed and adds R2 + Radicle release documentation.
+- **Direct ReBAR `GPU_UPLOAD` VRAM writes (`7cf388d`, `a689de1`, `a2c5c9d`, `1d40a7e`):**
+  - Adds `Host::uav_buffer_gpu_upload()` (probing `D3D12_OPTIONS16.GPUUploadHeapSupported` with automatic fallback on non-ReBAR GPUs) and enables `LARP_REBAR_BUFOBJ` and `LARP_REBAR_TAKEN` by default on ReBAR-capable GPUs for direct CPU→VRAM buffer object and non-readback taken-buffer writes.
+- **Static sampler descriptor tables for cross-run PSO caching (`d0bed0c`, `2b51dde`, `59f956f`):**
+  - Routes stage static samplers through host sampler-heap lists (`Stage::sampler_table`, `descriptor::host::lists_heap()`) so driver pipeline caches remain valid across runs under vkd3d-proton (extended in our RDNA 1 merge to preserve `SAMPLER_SPACE + shift` for mesh-as-compute stages and account for `mesh_out` root-signature dwords before the 64-dword budget check).
+- **Barrier & shader translator optimizations (`fb2cb31`, `42edfd9`, `927cf94`, `09d856a`, `60cf468`, `f004f27`):**
+  - In-place barrier deduplication post-`host_access` and `orders_indirect` recomputation; Wave32 single-lane `wave_base` LDS zero/atomic guard and prologue placement fix; coalesced small fed-heap writes before upload staging (`#936`); vectorized `trace_shadow_rays.hlsli` loads (preserving `#ifdef LARP_NO_RT` miss-only path for RDNA 1).
+- **VRAM residency, alias-pool & allocator fixes (`98825fe`, `0975335`, `6ec6533`, `476425d`, `c52be88`):**
+  - `LARP_ALLOCATOR_FREE_CAP` and `LARP_ALLOCATOR_MAX_RESETS` command-allocator idle cap & reset-age retirement (`allocators.rs`); `LARP_ALIAS_NO_COLOR_RT` color-RT exclusion from the Wine+AMD alias pool (`poolheap.rs`); shared alias pool residency priority kept at render-target priority (`#4650`); alias pool max-pages fix (`#4585`); process/system commit logging and per-minute `sessionwatch.rs`.
+- **~90 upstream `larpcity/larp` engine/stability/UX commits (`4a47d2a`, `27bc689`):**
+  - Native `2560x1080` 21:9 ultrawide support (`6668282`), photo mode screenshot saving (`31d1c9e`, `823238a`), offline Xbox Store DLC licenses (`5ac7d01`), FSR FG raw inverted-depth plane order fix (`d61f1d9`), configurable right-stick KB bindings (`#5471`), vector mouse/stick icons (`#5539`, `#5500`), driving radial-wheel mouse trigger fix (`#5524`), plus stability fixes across `resource.rs` (`#5557`), `tablefill.rs` (`#5556`), `streamed.rs` (`#5538`), `audio.rs` (`#5534`), `descriptor` (`#5522`, `#5488`), `draw.rs` (`#5504`), `shadow.rs` (`#5470`), `wcheap.rs` (`#5466`), `dstorage.rs` (`#5461`), `xasync.rs` (`#5490`), `xstore.rs` (`#5480`), and `larp-loader` (`#5548`, `#5543`).
+- **Linux launcher & benchmarking (`linux/`):**
+  - Adds Updates tab, Save Data manager, `2560x1080` + external session sync, and `bench_report.py` with 1%/0.1% lows and stutter/VRAM tracking.
 
 ---
 
-## 2. RDNA 1 Compatibility Layer (Added over `freaky-larp 2.0.0`)
+## 2. RDNA 1 Compatibility Layer (Added over `freaky-larp 2.1.1`)
 
 AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack three hardware D3D12 features assumed by upstream `larp` and `freaky-larp`: **SM 6.6 Mesh Shaders**, **`SV_Barycentrics`**, and **DXR Tier 1.1 inline ray tracing**.
 
@@ -80,7 +84,7 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 
 | Area | `rt-off` | `rt-off-xmem` | `rt-off-freaky` *(this branch)* |
 |---|---|---|---|
-| **Upstream Base** | `iceboerg00/larp-amd` (`4.6.1` / `larp 1.2`) | `DekompileDisDih/larp-xmem` (`1.6.1` / `larp 1.3.0`) | `freaky-larp-group/freaky-larp` (`2.0.0` / `larp 1.3.0`) |
+| **Upstream Base** | `iceboerg00/larp-amd` (`4.6.1` / `larp 1.2`) | `DekompileDisDih/larp-xmem` (`1.6.1` / `larp 1.3.0`) | `freaky-larp-group/freaky-larp` (`2.1.1` / `larp 1.3.0`) |
 | **RDNA 1 Pillars 1–4** | Full | Full (+ 1M & 2M no-RT shadow shaders) | Full (+ 1M & 2M no-RT shadow shaders) |
 | **`mimalloc`, `larp-recomp`, ReBAR Heap, AVX2 BCPack, Async Tex/Mip, RADV SDMA** | No | Yes | Yes |
 | **Wine+AMD Idle Allocator Cap/Retirement (`allocators.rs`) & Color-RT Alias Exclusion (`poolheap.rs`)** | No | No | **Yes (`98825fe`)** |

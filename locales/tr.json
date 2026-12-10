@@ -300,9 +300,9 @@
     "setting.hair_gpu_memory_budget.label": "Saç bellek bütçesi",
     "setting.hair_simulation_quality.about": "Saç simülasyonu kalitesi.",
     "setting.hair_simulation_quality.label": "Saç simülasyonu",
-    "setting.hud_placement.about": "Yerel ultra geniş ekran çıkışında HUD konumu: ortada veya ekran kenarlarında. Ultra geniş HUD kapalıyken yalnızca radarı taşır.",
+    "setting.hud_placement.about": "Yerel ultra geniş ekran çıkışında deneysel radar konumu.",
     "setting.hud_placement.label": "HUD konumu",
-    "setting.hud_scale.about": "Yerel ultra geniş ekran çıkışında HUD boyutu. Ultra geniş HUD kapalıyken yalnızca sol alta sabitlenmiş radarın boyutunu değiştirir.",
+    "setting.hud_scale.about": "Sol alta sabitlenmiş deneysel radar boyutu.",
     "setting.hud_scale.label": "HUD ölçeği",
     "setting.imposter_quality.about": "Uzak nesneler için düz yedek modellerin (imposter) kalitesi.",
     "setting.imposter_quality.label": "Imposter kalitesi",
@@ -525,6 +525,8 @@
     "setting.fov_third_on_foot.about": "Yayayken karakterin arkasındaki görünümün genişliği, 16:9'da yatay derece olarak. Varsayılan, oyunun kendi değeridir. Yalnızca 1.0.2.1 sürümü. Sayı, oyunun normal görünümü için kesindir; oyunun kamerasının daha geniş veya dar olduğu yerde sonuç da öyle olur.",
     "setting.fov_third_on_foot.label": "FOV: üçüncü şahıs, yaya",
     "setting.fov_third_vehicle.about": "Aracınızın arkasındaki görünümün genişliği, 16:9'da yatay derece olarak. Varsayılan, oyunun kendi değeridir. Yalnızca 1.0.2.1 sürümü. Sayı, oyunun normal görünümü için kesindir; oyunun kamerasının daha geniş veya dar olduğu yerde sonuç da öyle olur.",
-    "setting.fov_third_vehicle.label": "FOV: üçüncü şahıs, araç"
+    "setting.fov_third_vehicle.label": "FOV: üçüncü şahıs, araç",
+    "menu.choice.custom": "özel",
+    "menu.choice.special": "ekstra"
   }
 }
