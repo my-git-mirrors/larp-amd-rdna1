@@ -612,11 +612,16 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
 /// larp's issue 353, one from larp-amd's issue 119 on an RX 6600; two each learned on two
 /// players' PCs in 4.5.1: 35dff73759428365 on RX 9000 in larp-amd issues 476 and 479,
-/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order. Every such
+/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order, plus two that
+/// removed the device on RX 5000 (RDNA 1) test PCs under the mesh-as-compute fallback on
+/// native Windows (Adrenalin 32.0.21045.29003): 398971d1222d8f95 (DRED: indirect mesh
+/// draw, list stopped at command 275 of 385) and 19acd330dacc8f32 (learned on a second PC). Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 5] = [
+const DEFAULT_NO_LIVE_QUADS: [u64; 7] = [
+    0x19ac_d330_dacc_8f32,
     0x35df_f737_5942_8365,
+    0x3989_71d1_222d_8f95,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
@@ -1616,10 +1621,10 @@ mod no_live_quads_tests {
         // An AMD host's default is its list, keyed as that list asked for is; `all` is another key.
         assert_eq!(
             key(None, true).as_deref(),
-            Some("35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
+            Some("19acd330dacc8f32,35dff73759428365,398971d1222d8f95,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a")
         );
         assert_eq!(
-            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,35dff73759428365"), false),
+            key(Some("c10e7d95d8266d2a,b37565055f2f7d3b,59b1ba494f18c894,43fc2af1f70920f1,398971d1222d8f95,35dff73759428365,19acd330dacc8f32"), false),
             key(None, true)
         );
         assert_eq!(key(Some("ALL"), false).as_deref(), Some("all"));

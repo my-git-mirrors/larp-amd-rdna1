@@ -5,6 +5,10 @@ Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [ice
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
+## [Unreleased] – (`rt-off`)
+
+- Default safer-form (no-live-quads) list gains RDNA 1 pixel programs `398971d1222d8f95` and `19acd330dacc8f32` (tester DRED reports)
+
 ## [v0.3.0] – 2026-12-10 (`rt-off`)
 
 - `d8e61fa` (2026-12-10) Require doc checks in AGENTS.md and update README, CHANGES, and CHANGELOG for v0.3.0

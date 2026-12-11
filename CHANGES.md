@@ -69,6 +69,9 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 - **`crates/larp-gpu/src/nodof.rs`**, **`pipeline.rs`**: Optional GFX10 binary circle-of-confusion clamp patch (`LARP_DOF=off` / `LARP_NO_DOF=1`; stock DoF kept on by default) to disable depth-of-field blur cleanly for extra FPS.
 - **`crates/larp-gpu/src/display_awake.rs`**, **`host.rs`**: Keeps display/system awake (`SetThreadExecutionState`) only while the game window is foregrounded and visible.
 
+### RDNA 1 device-removal hardening (from tester DRED reports)
+- **`crates/larp-shader/src/emit/mod.rs`**: Adds pixel programs `398971d1222d8f95` (DRED: hang in an indirect mesh-fallback draw, list stopped at command 275 of 385, native Windows RX 5700 XT) and `19acd330dacc8f32` (learned on a second RX 5700 XT PC) to `DEFAULT_NO_LIVE_QUADS`, so they translate in the safer form from the first start instead of crashing once to learn it.
+
 ---
 
 ## 2. Preserved from Upstream `iceboerg00/larp-amd` (`amd-4.6.1`)
