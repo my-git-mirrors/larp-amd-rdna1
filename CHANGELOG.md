@@ -1,5 +1,11 @@
 # Changelog
 
+## [v0.3.0-testfix.1] – 2026-12-13 (`rt-off-vodka`)
+
+- Merge `skuza-oss/vodka` `ad61e45..1891845` (`LARP_COPY_SLAB` opt-out for `ownedslab`, RDNA 2 glass prepass exclusion, Radeon shadow classifier `R32_UINT` & negated branch fold).
+- Port `VGLALALA/vodka-rdna` `v1.3.3` (`e48536b`) `0x887A0006` AMD Windows GPU hang fixes: `AMD_UNSAFE_KILLS_GO_ON` (5 upstream hashes + RDNA 1 RX 5700 XT DRED hashes `19acd330dacc8f32` and `398971d1222d8f95`) and `!host_is_amd()` guard in `split_join`.
+- Port `VGLALALA/vodka-rdna` `#78` (`098203d`) off-lock `ownedslab` heap drop (`place_with_gone`) to prevent mutex stalls during `ID3D12Heap` release.
+
 ## [v0.3.0] – 2026-12-13 (`rt-off-vodka`)
 
 - Initial `rt-off-vodka` branch based on `skuza-oss/vodka` `v0.7.0` (`ad61e45`)

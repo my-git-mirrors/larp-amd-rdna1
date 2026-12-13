@@ -1,6 +1,6 @@
 # Branch Changes — `rt-off-vodka`
 
-This branch of **`larp-amd-rdna1`** is based on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (`v0.7.0`, `ad61e45`, GPL-3.0-or-later), with AMD/RADV fixes ported from **[VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** (`v1.3.0..v1.3.1`, `42819a4`, GPL-3.0-or-later), and adds the full **4-pillar AMD RDNA 1 (RX 5000 series) no-RT compatibility layer**.
+This branch of **`larp-amd-rdna1`** is based on **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (`v0.7.0+`, `1891845`, GPL-3.0-or-later), with AMD/RADV fixes ported from **[VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** (`v1.3.0..098203d`, GPL-3.0-or-later), and adds the full **4-pillar AMD RDNA 1 (RX 5000 series) no-RT compatibility layer** plus Windows RDNA 1 `0x887A0006` GPU-hang fixes.
 
 ---
 
@@ -12,6 +12,8 @@ This branch of **`larp-amd-rdna1`** is based on **[skuza-oss/vodka](https://gith
   - `6b35050` — Negated conditional branch fold, `R32_UINT` shadow-tile classifier flags on AMD (`LARP_CLASSIFIER_UINT`), and `ALLOW_COMPACTION` preserved on non-NVIDIA TLAS/BLAS updates.
   - `50865a8` — RADV wave64 facial animation fix (`half_sum` masked binary16 wave sums + `0aa7934094794dbf` heap-limit guard; adapted from `larpcity/larp` PRs #183 & #5459).
   - `1d86ea3` — `slotfree` release-build descriptor hold (`larp-amd` PR #209) + `t255` (`SLOT_STRIDE_CBV`) guarded buffer/CBV loads, repeated-branch fold (`larp-amd` PR #1026), and RDNA 2 glass prepass exclusion (`cad3ecfdcdcf2a7d` restricted to RDNA 3).
+  - `e48536b` (`v1.3.3`) — `AMD_UNSAFE_KILLS_GO_ON` exclusions (5 known AMD Windows `0x887A0006` pixel programs + RDNA 1 DRED pixel programs `19acd330dacc8f32` and `398971d1222d8f95`) and `!host_is_amd()` guard in `split_join` to avoid `amdxc64` compiler crashes and world-entry device removals.
+  - `098203d` (`#78`) — Drop replaced `ownedslab` `ID3D12Heap` objects outside the `SLABS`/`SHARED` mutex (`place_with_gone`), plus `LARP_COPY_SLAB` opt-out (`skuza-oss/vodka` `11a5c0c`).
 
 ---
 

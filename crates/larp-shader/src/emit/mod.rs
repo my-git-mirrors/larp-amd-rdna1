@@ -799,12 +799,26 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
+/// Pixel programs known to cause `0x887A0006` device removals on AMD Windows drivers
+/// (`amdxc64.dll`) unless killed lanes exit immediately (`without_live_quads`):
+/// `larp` #353, `larp-amd` #119, #476, #479, #493, #526, `vodka-rdna` v1.3.3 (`e48536b`),
+/// and RDNA 1 RX 5700 XT tester DRED reports (`19acd330dacc8f32`, `398971d1222d8f95`).
+const AMD_UNSAFE_KILLS_GO_ON: [u64; 7] = [
+    0x19ac_d330_dacc_8f32,
+    0x35df_f737_5942_8365,
+    0x3989_71d1_222d_8f95,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
+            KillsGoOn::ByHost => default && AMD_UNSAFE_KILLS_GO_ON.binary_search(&hash).is_err(),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
             KillsGoOn::Named(named) => named.binary_search(&hash).is_ok(),
