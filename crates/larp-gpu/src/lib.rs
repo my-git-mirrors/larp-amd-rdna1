@@ -16,6 +16,7 @@
 //! `present` (swap chain).
 
 mod submitzones;
+mod submitahead;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -26,19 +27,21 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod cullfirst;
+pub mod nvprofile;
 mod pix;
 mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+pub mod sysreport;
+mod hitch;
 mod hostmem;
+mod vramtrace;
 mod poolheap;
 mod ownedslab;
-mod copyheaps;
-mod residency;
 mod memory_saver;
 mod nodof;
-mod display_awake;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -47,6 +50,7 @@ pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
+mod detile_gpu;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -58,10 +62,16 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+pub mod framewarp;
+pub mod rr;
+pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+mod fgcar;
+pub mod fgrecord;
+pub mod xess;
+pub mod xefg;
 mod fsrfg;
-mod xefg;
 pub mod capture;
 pub mod console;
 pub mod antilag;
@@ -72,19 +82,26 @@ mod constcheck;
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
 mod copystat;
+/// The diagnostics build's counting allocator, for the binary to wrap its
+/// own in.
+#[cfg(feature = "diagnostics")]
+pub use copystat::Counting;
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+mod drivercache;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
+mod frametimes;
+pub mod hdr;
 mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
 mod halves;
-pub mod hdr;
+mod half_probe;
 pub(crate) mod hudless;
 mod host;
 mod indirect;
@@ -100,10 +117,14 @@ pub mod query;
 pub mod queue;
 mod queues;
 pub mod reflex;
+pub mod streamline;
 pub mod regions;
+mod paging;
+mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
+mod renderopt;
 mod rt;
 mod sampler;
 pub mod shader_cache;
@@ -138,7 +159,10 @@ pub mod wcdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
-pub use host::{alt_enter, ask_borderless, borderless_status, on_every_report, on_failure, on_frame_thread, on_report};
+pub use host::{
+    alt_enter, ask_borderless, ask_display_mode, borderless_status, display_mode_status, on_background_thread,
+    on_every_report, on_failure, on_frame_thread, on_report, on_window_input, set_frame_threads, window_input,
+};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
@@ -206,3 +230,10 @@ pub use watch::{
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
+
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

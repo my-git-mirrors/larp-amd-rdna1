@@ -1,13 +1,15 @@
 # Changelog
 
-Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (upstream `amd-4.6.1`, commit `6b5c936`).
+Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) (upstream `amd-4.7.3`, commit `3b762b7`).
 
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
-## [Unreleased] – (`rt-off`)
+## [v0.3.0-testfix.1] – 2026-12-13 (`rt-off`)
 
-- Default safer-form (no-live-quads) list gains RDNA 1 pixel programs `398971d1222d8f95` and `19acd330dacc8f32` (tester DRED reports)
+- Merge upstream `iceboerg00/larp-amd` **`amd-4.7.3`** (`5414ec2`, `9fc9808`, `3b762b7`): new `larp 1.3` graphics layer and shader translator, AMD `first-lane` heap handle preservation fix (`amd-4.7.1`), low-memory pipeline build completion fix, RX 6000 compute queue / shadows fix, native display keep-awake, `ownedslab`, `residency`, `larp-deflate`, `larp-opus`, and `mimalloc`.
+- Reapply 4-pillar RDNA 1 no-RT compatibility layer (mesh-as-compute + 3-phase batching with `flush_replay` before Phase 3, `SV_Barycentrics` fallback, 5 embedded `-DLARP_NO_RT=1` shadow-ray shaders + 9 `ambient.rs` hooks, `memory_saver` + `nodof` from `MrEikka/jaxe`).
+- `9875f3c` (2026-12-11) Add RDNA 1 pixel programs `398971d1222d8f95` and `19acd330dacc8f32` to `DEFAULT_NO_LIVE_QUADS` (tester DRED reports).
 
 ## [v0.3.0] – 2026-12-10 (`rt-off`)
 

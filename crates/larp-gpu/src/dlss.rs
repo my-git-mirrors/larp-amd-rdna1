@@ -1199,6 +1199,13 @@ fn make_feature(
     Some(Feature { handle: handle as usize, params: params as usize, render, output, auto_exposure })
 }
 
+/// The title's pre-exposure where DLSS can use it (finite and above 0),
+/// else 1: a NaN, an infinity, a 0 or a negative one would darken or blank
+/// the picture DLSS hands back.
+fn sanitize_pre_exposure(pre_exposure: f32) -> f32 {
+    if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 }
+}
+
 /// A title resource's host copy, made readable as a draw's shader view is
 /// (`draw.rs` `readable`): the title hands its upscaler inputs in a layout
 /// shaders read them in.
@@ -1505,3 +1512,20 @@ pub(crate) fn report(frames: f64) {
         FORCED.load(Relaxed),
     );
 }
+
+/// (vodka's sampler bias asks: the render ratio of DLSS as its own module measures it. This
+/// tree's DLSS keeps no such figure; `None` leaves that bias at nothing.)
+pub(crate) fn render_ratio() -> Option<f32> {
+    None
+}
+
+/// (vodka's ray reconstruction asks: whether NGX has that feature. Not in this tree's DLSS.)
+pub(crate) fn rr_available() -> bool {
+    false
+}
+
+/// The upscaler's evaluations since the start (vodka's ray reconstruction counts by them).
+pub(crate) fn evaluated_count() -> u64 {
+    EVALUATED.load(Relaxed)
+}
+

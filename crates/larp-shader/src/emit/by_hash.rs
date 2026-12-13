@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -60,7 +60,7 @@ const S_NOP: u32 = 0xBF80_0000;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
-fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
         .filter(|r| r.every_host || super::host_uses_wave32())
@@ -325,6 +325,14 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Programs whose scalar buffer reads (`s_buffer_load_dword*`) of a table's SRV at an offset
+/// the code computes must stop at the title's view (`Lower::smem`): each such entry is taken
+/// as a slot alone (`HostShader::slot_views`), so the host binds a raw view with the title's
+/// bounds and D3D12 gives zero past it, as the console's range check does. Elsewhere the
+/// entry may be served from the whole-heap view (`BYTES_IN_HEAP`), which keeps the view's
+/// start but not its end. What the program reads past its view: with the entries.
+const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -344,6 +352,8 @@ pub(super) struct Lowering {
     pub ordered_views: bool,
     /// [`EXCHANGED_ADDS`].
     pub exchanged_adds: bool,
+    /// [`BOUNDED_SCALAR_READS`].
+    pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -363,10 +373,24 @@ fn lowering_of(h: u64) -> Lowering {
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
-        // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
-            .then_some((4, 480)),
+        bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        // The shadow and raster classifiers access packed tile flags through R32_UINT
+        // (`LARP_CLASSIFIER_UINT=0`: through the float view, as vodka's default has it for
+        // an RTX 5060 that lost most of its shadows with this on).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
+        .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT: on unless
+/// `LARP_CLASSIFIER_UINT=0`, see [`lowering_of`].
+fn classifier_uint() -> bool {
+    if cfg!(test) {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_CLASSIFIER_UINT").is_ok_and(|v| v.trim() == "0"))
 }
 
 thread_local! {
@@ -381,6 +405,7 @@ thread_local! {
             own_barriers: None,
             ordered_views: false,
             exchanged_adds: false,
+            bounded_scalar_reads: false,
             uint_buffer: None,
         }) };
 }
@@ -416,6 +441,28 @@ pub(super) fn current_lowering() -> Lowering {
 /// (d3e5b737ea7cc150), whose APPROXIMATE local-waves form also leaves early-outs out, chose
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
+
+/// Programs of [`STRIPPED_GONE`] whose stripped forms also leave out the cautious half of the
+/// stall guard (`ir::loops_open`): the tiled shadow programs, which keep skips to it and fall
+/// to the approximate local-waves form with them (5 each in the first three). Their marks already end every loop
+/// of a region for a wave with no lane left. Keyed by hash so that the water program the guard
+/// was written for (CS_TransmissionVolumetrics_Tiled, dark 8 x 8 slabs without it) keeps it.
+pub(super) const LOOPS_OPEN: &[u64] = &[
+    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
+    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
+    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
+    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
+    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
+    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
+    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
+    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
+];
+
+/// Whether the program in `c` is one of [`LOOPS_OPEN`].
+pub(super) fn loops_open(c: &Container) -> bool {
+    LOOPS_OPEN.contains(&hash(c))
+}
 
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
@@ -504,7 +551,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            bounded_scalar_reads, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -524,6 +572,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
+        // Only when on, so that the digest of every program the list does not name stays
+        // as it was.
+        if bounded_scalar_reads {
+            f.u64(9);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -534,9 +587,86 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(6);
         any = true;
     }
+    if h == WATER_RESOLVE {
+        f.u64(9);
+        f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+        any = true;
+    }
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+// CS_TemporalResolve2_Water uses two five-tap searches when its depth-guided
+// samples fail. Only these ten radiance loads omit the producers' ray-ID check.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::{WATER_RESOLVE, water_fallback_load};
+
+    #[test]
+    fn only_guard_the_fallback_taps() {
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12244)); // first search
+        assert!(water_fallback_load(WATER_RESOLVE, 0x12594)); // second search
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc)); // depth-guided tap
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8)); // history input
+        assert!(!water_fallback_load(0, 0x12244));
+    }
+}
+
+/// The by-hash rules that apply to the program in `container`, named, for logs (a refused host
+/// pipeline names them): the same lookups as [`rules_for`]. Empty where none applies.
+pub fn rule_names(container: &[u8]) -> Vec<String> {
+    let Ok(c) = Container::parse(container) else {
+        return Vec::new();
+    };
+    let h = hash(&c);
+    let mut names = Vec::new();
+    if super::translated_program(&c).is_ok_and(|p| code_rules(&p.code).next().is_some()) {
+        names.push("code".to_owned());
+    }
+    if rules(&c) != Rules::default() {
+        names.push("rules".to_owned());
+    }
+    if let Some(rule) = rule_of(h) {
+        names.push(format!("whole={rule:?}"));
+    }
+    let l = lowering_of(h);
+    for (on, name) in [
+        (l.alike, "alike"),
+        (l.halves, "half_wave_lds"),
+        (l.batch, "batched_lane_reads"),
+        (l.counted, "counted_views"),
+        (l.chosen_samplers, "chosen_samplers"),
+        (l.ordered_views, "ordered_views"),
+        (l.exchanged_adds, "exchanged_adds"),
+    ] {
+        if on {
+            names.push(name.to_owned());
+        }
+    }
+    if let Some(dwords) = l.own_barriers {
+        names.push(format!("own_barriers={dwords}"));
+    }
+    if let Some((user_data, dword)) = l.uint_buffer {
+        names.push(format!("uint_buffer=user_data {user_data} dword {dword}"));
+    }
+    if idle_lds_reads_of(h) {
+        names.push("idle_lds_reads".to_owned());
+    }
+    if stripped_gone_of(h) {
+        names.push("stripped_gone".to_owned());
+    }
+    names
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -582,6 +712,117 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod loops_open_tests {
+    use super::*;
+
+    /// The nine tiled shadow programs that leave the cautious stall guard out.
+    const SHADOWS: [u64; 9] = [
+        0xd7db57731ada919b,
+        0xb4b0427232707598,
+        0xabd7a22106898c66,
+        0xf133e35efed2a48a,
+        0x20b78ee12ecdb57d,
+        0xce79e9eba7ae0348,
+        0xfa0bd10a35bfef3c,
+        0x922e1d0ee1e19a85,
+        0xbe6ce5d849d51127,
+    ];
+
+    /// CS_TV_Tiled, the water program the cautious guard was written for.
+    const WATER: u64 = 0x5dc3b25986622949;
+
+    #[test]
+    fn the_table_holds_the_nine_shadow_programs_and_nothing_else() {
+        let mut table = LOOPS_OPEN.to_vec();
+        table.sort_unstable();
+        let mut shadows = SHADOWS.to_vec();
+        shadows.sort_unstable();
+        assert_eq!(table, shadows);
+    }
+
+    #[test]
+    fn every_shadow_program_is_also_stripped_gone() {
+        // The table only narrows STRIPPED_GONE: a program outside it never reaches the guard.
+        for h in SHADOWS {
+            assert!(stripped_gone_of(h), "{h:#018x}");
+        }
+    }
+
+    #[test]
+    fn the_water_program_keeps_the_cautious_guard() {
+        // It is stripped like the shadows, so only this table keeps the guard on for it.
+        assert!(stripped_gone_of(WATER));
+        assert!(!LOOPS_OPEN.contains(&WATER));
+    }
+
+    #[test]
+    fn tables_name_each_program_once() {
+        let tables: [(&str, Vec<u64>); 14] = [
+            ("TABLE", TABLE.iter().map(|e| e.0).collect()),
+            ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
+            ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
+            ("ALIKE", ALIKE.to_vec()),
+            ("HALF_WAVE_LDS", HALF_WAVE_LDS.to_vec()),
+            ("BATCHED_LANE_READS", BATCHED_LANE_READS.to_vec()),
+            ("COUNTED_VIEWS", COUNTED_VIEWS.to_vec()),
+            ("CHOSEN_SAMPLERS", CHOSEN_SAMPLERS.to_vec()),
+            ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
+            ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
+            ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
+        ];
+        for (name, table) in tables {
+            let mut seen = std::collections::HashSet::new();
+            let twice: Vec<String> = table
+                .iter()
+                .filter(|&&h| !seen.insert(h))
+                .map(|h| format!("{h:016x}"))
+                .collect();
+            assert!(twice.is_empty(), "{name} names {twice:?} more than once");
+        }
+    }
+
+    /// The decoration blur's two programs, and no other, read their table's SRV with bounds.
+    #[test]
+    fn bounded_scalar_reads_name_the_decoration_blur_only() {
+        for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
+            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
+        assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod tiled_shadow_tests {
+    use super::stripped_gone_of;
+
+    #[test]
+    fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
+        let paired = [
+            0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
+            0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
+        ];
+        for h in paired {
+            assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
+        }
+        // The six #432 routes, plus the translated fallback for plain Cascades.
+        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
+                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+                  0x191ecaed66eea3b1] {
+            assert_eq!(super::rule_of(h), None, "{h:016x}");
+            assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
     }
 }

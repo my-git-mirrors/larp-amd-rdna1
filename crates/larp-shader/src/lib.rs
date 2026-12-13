@@ -53,17 +53,31 @@ pub const SOURCES: &str = env!("LARP_SHADER_SOURCES");
 pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 
 /// The switches the translation of a shader reads (`LARP_...`): part of
-/// what a kept translation was made with.
+/// what a kept translation was made with. The screen effect options
+/// (`LARP_DEPTH_OF_FIELD`, `LARP_VIGNETTE`, `LARP_DARK_EDGES` and their `F10`
+/// rows) are not among them: the translator reads none of them, `larp-gpu`'s
+/// `shader_cache` takes them from the settings and keys only the programs they change
+/// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_BARY_APPROX",
     "LARP_BVH_FENCES",
+    "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
+    "LARP_FAST_LEGACY_MUL",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
     "LARP_HOST_WAVE",
+    "LARP_IMAGE_INT_LOAD",
+    "LARP_JOIN_EDGES",
+    "LARP_LOOP_EXIT",
+    "LARP_CLASSIFIER_UINT",
+    "LARP_F16_NATIVE",
+    "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",
     "LARP_MESH_COUNTS",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_NATIVE_HALF_OPS",
+    "LARP_MESH_EXACT",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

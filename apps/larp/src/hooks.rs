@@ -2,7 +2,145 @@
 //! the build is `larp_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+fn opt_fence_wait_enabled() -> bool {
+    match std::env::var("LARP_OPT_FENCE_WAIT").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
+        _ => true,
+    }
+}
+
+/// Installs the native WaitOnAddress fence wait on the supported retail build
+/// unless disabled via `LARP_OPT_FENCE_WAIT=0` (`larpcity/larp#4477`).
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !opt_fence_wait_enabled() {
+        return;
+    }
+    let Some(hook) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        larp_loader::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            fence_wait_detour as *const () as usize,
+            &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait (WaitOnAddress)"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+/// Safety-net `WaitOnAddress` timeout in `fence_wait_detour` (LarpCity #5602).
+/// `fence::set()` wakes waiters immediately via `WakeByAddressAll`, so 25 ms
+/// avoids 1 ms OS timer wakeups on every 16–35 ms GPU-bound frame.
+const FENCE_WAIT_TIMEOUT_MS: u32 = 25;
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe {
+            larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, FENCE_WAIT_TIMEOUT_MS)
+        };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -413,6 +551,26 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     );
 }
 
+/// The budget for a `w` x `h` output (`None` before the size is known).
+fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
+    // At 4K `ui_layout` turns the UI plane off: the output's set only. Else
+    // it is 3840x2160, or, for a size the title does not list (16:10), up
+    // to larp-ultrawide's UI size (its Series S target); a block larger than
+    // the use is fine there, as its patches skip the leftover check
+    // (title+0x247AF2B).
+    let ui_plane = if (w, h) == (3840, 2160) {
+        0
+    } else {
+        let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
+        2 * surface(ui_w, ui_h)
+    };
+    u32::try_from((ui_plane + 2 * surface(w, h)).next_multiple_of(0x20_0000)).ok()
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
@@ -818,8 +976,8 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
 /// image whose entries are not the code the table names, is an error that
 /// stops the run. Call before the title runs, and before
 /// [`streamed_final`], which follows it.
-/// `budget`: the pool budget the launch asked for in the title's place, in
-/// bytes (`larp_gpu::pager`, `lower_budget`).
+/// `budget`: the category-scaling target the launch asked for, in bytes
+/// (`larp_gpu::pager`). The native total pool is preserved for required loads.
 pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Result<(), String> {
     let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_pager) else {
         return Err("no table of the streaming pager's entry points for this build (stream pager): the layer serves \
@@ -975,20 +1133,13 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
-/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
-/// the driver's sleep with the start of a frame's simulation and that
-/// simulation's end (`larp_gpu::reflex`).
-///
-/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
-/// before the input is read. The two are never on together on one card (a
-/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
-/// for the day one does.
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's
+/// sleep with the start of a frame's simulation and that simulation's end
+/// (`larp_gpu::reflex`). Anti-Lag 2 is not called here but where the title's
+/// frame begins (`larp_gpu::antilag`, as SAS CNF LARP LAUNCHER has it).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
-    #[cfg(windows)]
-    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1103,9 +1254,14 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    // Lists written down (`LARP_DEFER_LISTS`): the tables the rewrite writes
+    // are kept from the draws being translated until it ends. Under the lock
+    // above: one rewrite at a time takes the tables' locks.
+    let drained = larp_hle::thin_drain();
     GLOBAL_TABLE_INSIDE.set(true);
     let result = original(context, block);
     GLOBAL_TABLE_INSIDE.set(false);
+    drop(drained);
     drop(held);
     result
 }
@@ -1531,6 +1687,9 @@ static UPSCALER_CAPS: AtomicUsize = AtomicUsize::new(0);
 /// its Series S branch (0x40), read after the call (it fills them on first
 /// use), while the settings have DLSS or FSR as the title last took them
 /// (`larp_gpu::dlss` `answers`). FidelityFX is then answered by that.
+/// Conversely, when the title picks 7 (Series S's `FFX_FSR4`) while neither
+/// DLSS nor FSR is answering, fall back to 6 (native TAAU) so unsupported
+/// Xbox FSR4 ACO shaders do not fail or stall pipeline compilation.
 extern "system" fn upscaler_mode_picked() -> u32 {
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns the mode in eax.
@@ -1538,7 +1697,13 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let picked = original();
     // SAFETY: the title's global, a byte in its mapped image.
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
-    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() { 7 } else { picked };
+    let answered = if picked == 6 && caps & 0x40 != 0 && larp_hle::dlss::answers() {
+        7
+    } else if picked == 7 && !larp_hle::dlss::answers() {
+        6
+    } else {
+        picked
+    };
     larp_hle::dlss::mode_picked(picked, answered);
     answered
 }
@@ -1632,12 +1797,14 @@ extern "system" fn reset_sizes() {
 /// In place of `frame_upscaler_fsr_render_size`: the function itself, then
 /// a render size of ours over its results. On a device that is not a
 /// Series S the function gives the output size, which no state of the
-/// title renders at (its own upscaler renders at 0.6667 of the output on
-/// both consoles, its Series S branch here too) and whose render targets
-/// the title's write-combined heap has no room for.
+/// title's own renders at (its own upscaler renders at 0.6667 of the output
+/// on both consoles, its Series S branch here too).
 /// The render size on the path DLSS or FSR answers is the part of the output size
 /// the settings ask for, on the title's grid (`larp_gpu::dlss`
 /// `render_size`); the title's own on its consoles is 0.6667, DLSS Quality.
+/// Native (1.0, DLAA) fits the write-combined heap as `capacities` grows it,
+/// on Series X only: the title asserts at it on a Series S, so `dlss` answers
+/// it there as Quality.
 extern "system" fn fsr_render_size(fsr: usize, width: *mut i32, height: *mut i32, out_width: i32, out_height: i32) -> i32 {
     type Original = extern "system" fn(usize, *mut i32, *mut i32, i32, i32) -> i32;
     // SAFETY: what the detour stored before this could be reached: the
@@ -1712,6 +1879,27 @@ pub fn upscaler_mode(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool
             larp_hle::dlss::not_used("a hook of the title's upscaler was not placed");
             false
         }
+    }
+}
+
+/// Detours `frame_upscaler_pick_mode` alone when neither DLSS nor FSR is
+/// active, so Series S (`FFX_FSR4`) falls back cleanly to the title's native
+/// TAAU (6).
+pub fn upscaler_fallback(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    UPSCALER_CAPS.store(base + mode.caps, Ordering::Relaxed);
+    let f = &mode.pick;
+    let entry = upscaler_mode_picked as *const () as usize;
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+        Ok(()) => tracing::debug!(
+            "hook: frame_upscaler_pick_mode at title+{:#x} (Series S TAAU fallback)",
+            f.rva
+        ),
+        Err(e) => tracing::warn!(
+            "upscaler: frame_upscaler_pick_mode at title+{:#x} not placed: {e}",
+            f.rva
+        ),
     }
 }
 
@@ -2107,6 +2295,30 @@ extern "C" fn first_person_select() {
     )
 }
 
+/// Takes out the title's limit on the camera's turn between two frames in the image at `base`, if it is a
+/// build we have it for (`larp_game::hooks::Hooks::camera_turn_limit`): the motion vectors of fast turns are
+/// right then, for the upscalers and every frame generator, which otherwise draw the car and the character
+/// twice in a fast turn. `LARP_TURN_LIMIT=1` leaves the limit. Call before the title runs.
+pub fn camera_turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.camera_turn_limit) else {
+        tracing::warn!("hook: none for this build (camera turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if std::env::var_os("LARP_TURN_LIMIT").is_some_and(|v| v == "1") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet; a
+    // conditional jump becomes nops of its length: the way of a slow turn. The bytes are compared first.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
+    }
+}
+
 /// Detours the title's camera selector in the image at `base`, if it is a
 /// build we have it for: the `first_person` option (the settings file, the
 /// menu's row, F7) then switches the title's first-person view. Call
@@ -2126,6 +2338,30 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
+    }
+}
+
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03; via larpcity/larp #3362):
+/// removes the title's limit on the camera's turn between two frames, which
+/// made the motion vectors of fast turns far too short (`LARP_TURN_LIMIT=1`
+/// leaves the clamp in place). Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.camera_turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    if larp_core::switch::on("LARP_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!(
+            "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
+            l.rva
+        ),
     }
 }
 
@@ -2510,6 +2746,155 @@ pub fn speech(blake3_hex: &str, base: usize) {
         match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
+        }
+    }
+}
+
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn install_population_group(
+    specs: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &larp_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density sliders adjust ambient spawns live (larpcity #2563).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd/traffic sliders do nothing");
+        larp_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place = |name: &str, f: &larp_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: exact verified prologues in mapped image `base` before title execution starts.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
+    larp_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+#[cfg(test)]
+mod backbuffer_budget_tests {
+    use super::{backbuffer_budget_for, budget_now};
+
+    #[test]
+    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
+        // Listed: the environment's size is the run's.
+        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
+        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
+        // 16:10: waits for the first settings apply, which takes 2560x1440
+        // when the any-resolution patches did not go in.
+        assert_eq!(budget_now(Some((2560, 1600))), None);
+        assert_eq!(budget_now(Some((3840, 2400))), None);
+        assert_eq!(budget_now(None), None);
+    }
+
+    #[test]
+    fn budgets_match_the_title_at_every_listed_output() {
+        // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
+        assert_eq!(backbuffer_budget_for(3840, 2160), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0520_0000));
+        assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x05E0_0000));
+        assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));
+        assert_eq!(backbuffer_budget_for(1280, 720), Some(0x0480_0000));
+        assert_eq!(backbuffer_budget_for(0, 0), None);
+    }
+
+    #[test]
+    fn budgets_at_16_10_hold_the_larger_ui_plane() {
+        // The output's two buffers and the UI plane's two at 3840x2400 (30x19 tiles of 64 KiB).
+        assert_eq!(backbuffer_budget_for(2560, 1600), Some(0x0680_0000));
+        assert_eq!(backbuffer_budget_for(1920, 1200), Some(0x05A0_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2400), Some(0x0900_0000));
+    }
+
+    #[test]
+    fn the_ui_plane_is_the_size_larp_ultrawide_lays_the_ui_out_at() {
+        let def = larp_game::settings::SETTINGS
+            .iter()
+            .find(|s| s.key == "resolution")
+            .unwrap();
+        for c in def.choices {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            if !larp_game::settings::title_lists(w, h) {
+                assert_eq!(
+                    larp_game::settings::ui_plane(w, h),
+                    larp_ultrawide::ui_size((w, h)),
+                    "{}",
+                    c.text
+                );
+            }
         }
     }
 }

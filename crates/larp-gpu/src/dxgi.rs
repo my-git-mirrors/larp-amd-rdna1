@@ -221,16 +221,45 @@ const _: () = assert!(size_of::<Mode>() == 32);
 
 /// The size of the display the console reports: 3840x2160 (a console
 /// reports the television it is plugged into: a Series X on a 1080p set
-/// lists a 1080p mode).
+/// lists a 1080p mode), or `LARP_DISPLAY_SIZE=<width>x<height>`.
 /// shortcut: not yet the host display's own size; make it so once a title
 /// is seen to render for the mode it is given.
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
-        let size = (3840, 2160);
+        let asked = std::env::var("LARP_DISPLAY_SIZE").ok();
+        let parsed = asked.as_deref().and_then(parse_display_size);
+        if let (Some(value), None) = (&asked, parsed) {
+            tracing::warn!(value = %value, "LARP_DISPLAY_SIZE: not <width>x<height>, 3840x2160 kept");
+        }
+        let size = parsed.unwrap_or((3840, 2160));
         tracing::info!(width = size.0, height = size.1, "display: the mode reported to the title");
         size
     })
+}
+
+fn parse_display_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.trim().split_once(['x', 'X'])?;
+    let size = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (size.0 >= 640 && size.1 >= 360 && size.0 <= 7680 && size.1 <= 4320).then_some(size)
+}
+
+#[cfg(test)]
+mod display_size_tests {
+    use super::parse_display_size;
+
+    #[test]
+    fn reads_width_by_height() {
+        assert_eq!(parse_display_size("2560x1440"), Some((2560, 1440)));
+        assert_eq!(parse_display_size(" 1920 X 1080 "), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn refuses_what_is_not_a_display_size() {
+        for value in ["", "2560", "2560x", "x1440", "abcxdef", "0x0", "100x100", "99999x1440"] {
+            assert_eq!(parse_display_size(value), None, "{value}");
+        }
+    }
 }
 
 /// The console's mode list: one 4K mode at 60 Hz (the title looks

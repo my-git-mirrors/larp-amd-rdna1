@@ -21,11 +21,63 @@ mod subrender;
 mod translate;
 mod ultrawide;
 mod ziplogs;
+mod weather;
 
 use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+
+/// The process's allocator: mimalloc v3 (3.3.2), whose per-thread heaps
+/// keep the translation workers and the recording threads from queueing on
+/// the system heap's locks. Only Rust's global allocator goes through
+/// mimalloc; the title's CRT `malloc`, `XMemVirtualAlloc`, D3D12 and the
+/// driver keep the system's heaps and `VirtualAlloc`.
+#[cfg(not(feature = "diagnostics"))]
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "diagnostics")]
+#[global_allocator]
+static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+
+/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
+/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
+/// commit page memory on demand, part of the lower commit charge of
+/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
+/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
+/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
+/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
+/// Recheck both when bumping `libmimalloc-sys` (v2 has no
+/// `page_commit_on_demand`; its option list ends at 38).
+#[cfg(windows)]
+const MI_OPTION_PURGE_DELAY: i32 = 15;
+#[cfg(windows)]
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
+
+#[cfg(windows)]
+unsafe extern "C" {
+    // Exported by the mimalloc library the `mimalloc` crate links (without
+    // its `extended` feature the binding is not re-exported).
+    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
+}
+
+/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
+/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
+/// environment variable marks its option initialised and still wins.
+#[cfg(windows)]
+fn tune_allocator() {
+    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
+        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+    }
+}
+
+/// The build's identity (`build.rs` `build_id`), kept in the executable as
+/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+#[used]
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
@@ -97,7 +149,20 @@ enum Command {
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
-        /// Worker threads (default: every logical core).
+        /// Worker threads (default: every logical core; with --pipelines
+        /// 3/4 of them, 2 to 24, fewer on low commit headroom).
+        #[arg(long)]
+        jobs: Option<usize>,
+    },
+    /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
+    /// using the exact same host device limits and cache key as `larp run`.
+    PrepareShaders {
+        paths: Vec<PathBuf>,
+        /// Also warm host D3D12 pipelines for each translated shader.
+        #[arg(long)]
+        pipelines: bool,
+        /// Worker threads (default: every logical core; with --pipelines
+        /// 3/4 of them, 2 to 24, fewer on low commit headroom).
         #[arg(long)]
         jobs: Option<usize>,
     },
@@ -116,10 +181,10 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// Target in MB for lowering texture and geometry category budgets,
+        /// relative to the console's streaming pool. The native total pool
+        /// stays available for required loads. The title drops levels to fit
+        /// the category targets.
         #[arg(long, value_name = "MB")]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in
@@ -152,6 +217,10 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Put NVIDIA's shader heap setting into this program's driver profile
+    /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
+    /// administrator rights, 3 nothing to do here.
+    Nvprofile,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -167,7 +236,11 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    tune_allocator();
     larp_core::logging::init();
+    // Logs the whole marker so link-time optimisation cannot drop its text.
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -203,6 +276,11 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
+        Command::PrepareShaders {
+            paths,
+            pipelines,
+            jobs,
+        } => translate::prepare_shaders(paths, pipelines, jobs),
         Command::Run {
             exe,
             unimplemented,
@@ -213,6 +291,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The start options chosen in the settings menu, where the environment leaves them.
+            run::menu_choices(&exe);
             if execute {
                 advisor::check();
                 mods::load_mfg();
@@ -245,6 +325,7 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
+        Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
     }
 }
 

@@ -292,6 +292,13 @@ impl Pass {
 /// what `back` holds (`blend`) or in place of it. The draw sets the list's
 /// descriptor heap, root signature, pipeline, target, viewport, scissor
 /// and topology and puts none of them back. False if nothing was drawn.
+/// `last`: this is the picture's last draw before the screen, so it is fitted
+/// to the window's shape ([`aspect_viewport`]) and takes the exposure; not
+/// `last`: over all of `back` as it is, because a later draw does both
+/// (AMD's swap chain's present callback, `crate::fsrfg::fits`: its frame
+/// generation must be given the whole picture, which its depth and motion
+/// vectors are of, and not one drawn smaller between black bars).
+///
 /// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
 /// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
@@ -344,13 +351,15 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+    last: bool,
 ) -> bool {
     let target = host.rtv(0, Some(back), None);
-    record_to(host, list, target, size, format, plane, viewed, blend, aspect_viewport(size))
+    record_to(host, list, target, size, format, plane, viewed, blend, last)
 }
 
-/// As [`record`], with the caller's render target view and viewport. The AMD
-/// present callback uses its own view and the viewport of the prepared frame.
+/// As [`record`], into a render target view the caller made of the back
+/// buffer: for a list of another thread's (AMD's swap chain's present
+/// callback, `crate::fsrfg`), which must not share the host's views.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn record_to(
     host: &crate::host::Host,
@@ -361,7 +370,7 @@ pub(crate) fn record_to(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
-    viewport: Option<D3D12_VIEWPORT>,
+    last: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -386,7 +395,7 @@ pub(crate) fn record_to(
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
         let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+        let exposure_mul = if blend || !last { 1.0f32 } else { exposure_ev().exp2() };
         let paper_white = crate::hdr::paper_white();
         let flags: u32 = if hdr && blend {
             2
@@ -397,7 +406,8 @@ pub(crate) fn record_to(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let vp = viewport.unwrap_or(D3D12_VIEWPORT {
+        let fitted = if last { aspect_viewport(size) } else { None };
+        let vp = fitted.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -405,7 +415,7 @@ pub(crate) fn record_to(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
-        if !blend && viewport.is_some() {
+        if !blend && fitted.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);

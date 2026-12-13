@@ -66,9 +66,10 @@ fn append_to_log(text: &str) {
         .map_or(0, |d| d.as_secs());
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = write!(f, "unix time {now}, process {}\n{text}\n{}", std::process::id(), larp_core::crashctx::context());
     }
 }
+
 
 /// The title's last lines of debug output, kept for crash reports.
 static SAID: std::sync::Mutex<std::collections::VecDeque<String>> =
@@ -346,7 +347,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
@@ -497,6 +498,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(cause) = known_cause(at) {
+        line(format!("  [advisor] {cause}"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -750,6 +754,47 @@ pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mu
 }
 
 /// `module+rva`, or the bare address.
+/// What a stop at a place of the title's image is known to come from (the
+/// offsets other forks' users and ours have tracked down, 8.12.), said in the
+/// crash log beside it, so that a player sees the fix without a report.
+fn known_cause(address: usize) -> Option<&'static str> {
+    let place = module_of(address)?;
+    let (module, offset) = place.split_once('+')?;
+    if !module.starts_with("larp-image") {
+        return None;
+    }
+    let offset = usize::from_str_radix(offset.trim_start_matches("0x"), 16).ok()?;
+    known_cause_at(offset)
+}
+
+/// [`known_cause`] by offset into the title's image.
+fn known_cause_at(offset: usize) -> Option<&'static str> {
+    Some(match offset {
+        0x3e4_2541 => {
+            "this stop a few seconds after the title screen comes from a missing game file: data\\ttdb\\graphics\\ttdb_graphics.ttpf (34,411,776 bytes) in the game's folder; incomplete copies lack the graphics folder. Copy the game's files again."
+        }
+        0x247_af2d => {
+            "this stop at start-up comes from an output resolution the console preset does not support: remove the resolution line from settings.ini, or pick one the launcher offers."
+        }
+        0x221_9650 => {
+            "this stop during the boot screens comes from native 1080p (upscaler_mode = native) on the Series S preset: set upscaler_mode to quality or performance in settings.ini, or use series-x."
+        }
+        0x223_7178 | 0x223_7320 => {
+            "this stop within a second of start-up comes from a game package that does not mount: appdata0.rpf missing, damaged or renamed, or game_scarlett_master.exe not in the folder of the .rpf files."
+        }
+        0x1ce_6e13 | 0x29d_efb1 => {
+            "this stop comes from a truncated or zero-filled game package (often pack\\story000_restofworld\\story000_restofworld.rpf or levels.rpf after an interrupted copy): copy the game's files again."
+        }
+        0x4dc_bc9d => {
+            "this stop about 15 s after launch comes from the game finding no audio output it can use; this build keeps running without sound. If it repeats: Settings > System > Sound > your device > Spatial sound > Windows Sonic for Headphones once."
+        }
+        0x221_5c35 | 0x23c_f683 => {
+            "the game's own 30-second hang watchdog stopped it (its main loop stood still: a long first shader compile or a stalled disk). Start again: what was compiled is kept."
+        }
+        _ => return None,
+    })
+}
+
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
 }
@@ -814,5 +859,19 @@ fn memory_at(address: usize) -> String {
     match module_of(address) {
         Some(module) if info.Type == MEM_IMAGE => format!("{protect}, in {module}"),
         _ => protect,
+    }
+}
+
+#[cfg(test)]
+mod known_cause_tests {
+    use super::known_cause_at;
+
+    #[test]
+    fn known_offsets_have_a_cause_and_others_none() {
+        for offset in [0x3e4_2541, 0x247_af2d, 0x221_9650, 0x223_7178, 0x223_7320, 0x1ce_6e13, 0x29d_efb1, 0x4dc_bc9d, 0x23c_f683] {
+            assert!(known_cause_at(offset).is_some(), "{offset:#x}");
+        }
+        assert!(known_cause_at(0x3e4_2540).is_none());
+        assert!(known_cause_at(0).is_none());
     }
 }

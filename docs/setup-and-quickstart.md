@@ -74,6 +74,14 @@ If your PC has both an Intel/AMD integrated GPU and a dedicated NVIDIA/AMD GPU, 
 | **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+#### RX 6600 (8 GB) on Linux with Proton and Mesa RADV
+
+If the card fills during play, try putting command buffers in system RAM. For a Steam launch, set `RADV_PERFTEST=nosam %command%` in **Launch Options**. For a shell launch, prefix your usual Series S command with `RADV_PERFTEST=nosam`. If you already set `RADV_PERFTEST`, add `nosam` to its comma-separated list. An explicit `sam` takes priority on Mesa 26.2.7.
+
+Tests used a custom Larp build on an RX 6600 and Mesa 26.2.7. In two pairs of fresh launches, the setting freed 696 and 724 MiB of game VRAM. The GPU read the buffers over PCIe. Median frames took 2.1 and 1.8 ms longer.
+
+If this leaves room on the card, try `stream_budget = 3200` in `Larp/options.ini`. This is a limit on streamed textures and geometry. In one Series S save at 1080p with FSR 4 Performance and texture detail two levels down, the game used about 2,742 MiB of that allowance. On two 15-minute walks with the same inputs, raising the limit from 2,500 to 3,200 MiB reduced the number of frames taking at least 100 ms from 14 to 5. Whole-card use peaked at 6,781 of 8,176 MiB with the higher limit. To revert, restore your previous budget and remove the `nosam` option.
+
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.

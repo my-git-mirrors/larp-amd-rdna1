@@ -85,6 +85,8 @@ pub(crate) enum Pool {
     FrameGen,
     /// The sharpening pass's copy of the upscaled picture (`crate::sharpen`).
     Sharpen,
+    /// Ray Reconstruction's guide textures (`crate::rr`).
+    RayReconstruction,
     /// Upload and staging memory the CPU fills for the card to read.
     Upload,
     /// Memory the card writes for the CPU to read: read-back buffers,
@@ -100,7 +102,7 @@ pub(crate) enum Pool {
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 14] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -110,6 +112,7 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::Bind,
     Pool::FrameGen,
     Pool::Sharpen,
+    Pool::RayReconstruction,
     Pool::Upload,
     Pool::ReadBack,
     Pool::Diagnostics,
@@ -130,6 +133,7 @@ impl Pool {
             Pool::Bind => ("pool.bind", "bind scratch, tables"),
             Pool::FrameGen => ("pool.frame_gen", "frame generation"),
             Pool::Sharpen => ("pool.sharpen", "sharpening"),
+            Pool::RayReconstruction => ("pool.ray_reconstruction", "ray reconstruction"),
             Pool::Upload => ("pool.upload", "upload, staging"),
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
@@ -225,12 +229,16 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
+    if place == Place::Card {
+        crate::vramtrace::counted(bytes);
+    }
     let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    crate::residency::set(object, pool, place);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -368,8 +376,18 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
+/// How often the line is written: in a diagnostics log (debug level) every 30 s; in a
+/// release log every five minutes, so a player's log shows where the PC's and the card's
+/// memory go (8 December: 23 GB committed, the layer's share not visible in a release log).
 const EVERY: Duration = Duration::from_secs(30);
+const EVERY_RELEASE: Duration = Duration::from_secs(300);
+/// How often the line is written when `LARP_MEM_LOG=1` is set in release builds.
+const EVERY_MEM_LOG: Duration = Duration::from_secs(10);
+
+fn mem_log_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MEM_LOG").as_deref() == Ok("1"))
+}
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -380,24 +398,28 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    let every = if tracing::enabled!(tracing::Level::DEBUG) { EVERY } else { EVERY_RELEASE };
+    // (vodka returns here unless `LARP_MEM_LOG` or the debug level is on; this tree's
+    // report also comes in a release build, at the longer interval.)
+    let force_info = mem_log_enabled();
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    let every = if force_info { EVERY_MEM_LOG } else { every };
+    if !passed && now < WRITTEN.load(Ordering::Relaxed) + every.as_millis() as u64 {
         return;
     }
     WRITTEN.store(now, Ordering::Relaxed);
-    line(groups, passed);
+    line(groups, passed, force_info);
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
 /// the mip handles' lock (`crate::mips::kept_bytes`): once a line, not by
 /// the panel.
-fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
     let mb = |b: u64| b >> 20;
     let a = now();
     let kept = crate::mips::kept_bytes();
@@ -430,9 +452,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             )
         },
     );
-    tracing::debug!(
+    let text = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -465,6 +487,16 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
+        match crate::residency::counts() {
+            (0, 0) => String::new(),
+            (set, failed) => format!("; residency priority set on {set} objects ({failed} refused)"),
+        },
         crate::cardmem::line(&a, kept)
     );
+    if tracing::enabled!(tracing::Level::DEBUG) {
+        tracing::debug!("{text}");
+    } else {
+        tracing::info!("{text}");
+    }
+    tracing::info!("the layer's heaps of placed buffers, MB: {}", crate::heaps::line());
 }

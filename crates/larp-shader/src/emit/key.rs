@@ -26,11 +26,13 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 1;
+pub const EPOCH: u32 = 2;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
 pub const REVISIONS: &[(&str, u32)] = &[
+    // Native float-to-half conversion on devices that passed the probe.
+    ("native_half", 3),
     // Programs lowered with the forms for 32-lane waves (`host_uses_wave32`).
     ("wave32", 1),
     // A host of 64-lane waves retrying with the 32-lane forms what does not
@@ -49,6 +51,12 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // AMD-native med3/arcp rcp lowering.
+    ("amd_fast_math", 1),
+    ("fast_legacy_mul", 1),
+    ("native_half_ops", 1),
+    ("native_min_max", 1),
+    ("rdna4", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -56,6 +64,7 @@ pub const REVISIONS: &[(&str, u32)] = &[
 fn takes(name: &str) -> bool {
     use super::lower;
     match name {
+        "native_half" => super::half_convert::native(),
         "wave32" => lower::host_uses_wave32(),
         "wave64_retry" => lower::host_runs_wave64() && !lower::host_uses_wave32(),
         "heap_first_lane" => lower::heap_first_lane(),
@@ -64,6 +73,11 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "amd_fast_math" => lower::host_is_amd(),
+        "fast_legacy_mul" => lower::fast_legacy_mul(),
+        "native_half_ops" => super::half_convert::native_ops(),
+        "native_min_max" => super::half_convert::native_min_max(),
+        "rdna4" => lower::host_is_rdna4(),
         _ => true,
     }
 }

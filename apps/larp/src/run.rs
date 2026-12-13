@@ -133,12 +133,10 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        if let Some(keys) = larp_hle::modules::gameinput::mnk::prompt_keys() {
-            larp_game::prompts::use_bound_keys(keys);
+        // The key caps name the keys the player bound (the LarpCity input layer's `controls.ini`).
+        if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+            larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
         }
-        larp_game::prompts::use_printed_letters(
-            larp_hle::modules::gameinput::mnk::printed_letters(),
-        );
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
@@ -146,20 +144,25 @@ pub fn run(
             _ if larp_hle::modules::gameinput::playstation_pad_present() => {
                 Some(larp_game::prompts::Style::PlayStation)
             }
-            _ if larp_hle::modules::gameinput::mnk::enabled() => {
+            _ if larp_hle::modules::gameinput::mouse::mnk_enabled() => {
                 Some(larp_game::prompts::Style::KeyCaps)
             }
             _ => None,
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+        // `auto` (and unset): the prompts follow the device used last (fork pull request 658).
+        use larp_game::prompts::{self, Style};
+        let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
+        if let Some(b) = build {
+            let (styles, pick): (Vec<Style>, prompts::hook::Pick) = if dynamic {
+                prompts::follow_input(style);
+                (vec![Style::KeyCaps, Style::PlayStation], Box::new(prompts::input_style))
+            } else {
+                (style.into_iter().collect(), Box::new(move || style))
             };
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
+            if !styles.is_empty() {
+                match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                    Ok(()) => println!("prompts        native UI hook placed (live={dynamic})"),
+                    Err(error) => println!("prompts        hook refused: {error}"),
                 }
             }
         }
@@ -169,6 +172,15 @@ pub fn run(
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
     larp_hle::modules::xmem::reserve_low4g_cushion();
+    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
+    // normally or unwinds after startup.
+    struct PadReleaseGuard;
+    impl Drop for PadReleaseGuard {
+        fn drop(&mut self) {
+            larp_hle::modules::gameinput::shutdown();
+        }
+    }
+    let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // (The settings file was loaded above, before the button prompts, and so before the hooks that read it.)
@@ -182,6 +194,28 @@ pub fn run(
     }
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // The PC's figures in the log's head, and with the run's options in every crash report
+    // (8 December: most reports came without them). Folders are left out of the options: they
+    // name the player's user.
+    {
+        let cache = std::env::var_os("LARP_CACHE_DIR").map(std::path::PathBuf::from);
+        let system = larp_hle::sysreport::system(title_dir, cache.as_deref());
+        let mut options: Vec<String> = std::env::vars()
+            .filter(|(k, _)| k.starts_with("LARP_") && !k.ends_with("_DIR") && !k.ends_with("_PATH"))
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        options.sort();
+        larp_core::crashctx::set_context(format!(
+            "build {}; console {}
+settings: {}
+options: {}
+{system}",
+            env!("LARP_VERSION"),
+            if matches!(console, Console::SeriesS) { "Series S" } else { "Series X" },
+            larp_hle::settings::SUMMARY.get().map_or("(none read)", |s| s.as_str()),
+            if options.is_empty() { "(none)".to_owned() } else { options.join(" ") },
+        ));
+    }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -200,6 +234,7 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
@@ -210,7 +245,9 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::camera_turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -218,9 +255,21 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
-    // Mouse and keyboard (`LARP_MNK=1`): the mouse camera hook, before the title runs.
+    // Sleeping workers woken for queued jobs when the main thread waits (`LARP_JOIN_WAKE`).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // The mouse on the world map (build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mapmouse::install(image.base()) };
+    // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
+    // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The title's script natives, for the benchmark's set-up (a place, a vehicle, the weather).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::natives::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -507,5 +556,125 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) {
     });
     if let Err(error) = started {
         eprintln!("LARP_TITLE_WATCHDOG=0: the title's watchdog could not be told to quit: {error}");
+    }
+}
+
+/// The start options chosen in the settings menu (its own file beside the
+/// title's settings file, `larp_hle::settings`): each variable the
+/// environment does not set is set from it. Run before the advisor, mods and
+/// title. From LarpCity; its options for LarpCity-only GPU paths (MFG
+/// unlocker, Streamline frame generation, stretch, display mode) are left out,
+/// and the budgets stay larp-amd's (options.ini).
+pub fn menu_choices(exe: &Path) {
+    let Ok(cfg) = larp_core::Config::load() else { return };
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
+    let settings = storage.with_file_name("settings.ini");
+    let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+        ("controls", "LARP_CONTROLS", |v| match v {
+            "mnk" => Some("mnk"),
+            "pad" => Some("pad"),
+            _ => None,
+        }),
+        ("prompts", "LARP_PROMPTS", |v| match v {
+            "xbox" => Some("xbox"),
+            "playstation" => Some("playstation"),
+            "keys" => Some("keys"),
+            _ => None,
+        }),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("ds_trigger_strength", "LARP_DS_TRIGGER_STRENGTH", |v| match v {
+            "medium" => Some("medium"),
+            "weak" => Some("weak"),
+            "off" => Some("off"),
+            _ => None,
+        }),
+        ("ds_lightbar", "LARP_DS_LIGHTBAR", |v| match v {
+            "off" => Some("off"),
+            "blue" => Some("blue"),
+            "red" => Some("red"),
+            "amber" => Some("amber"),
+            "magenta" => Some("magenta"),
+            "white" => Some("white"),
+            _ => None,
+        }),
+        ("ds_haptics", "LARP_DS_HAPTICS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
+            "0" => Some("0"),
+            "4" => Some("4"),
+            "6" => Some("6"),
+            "8" => Some("8"),
+            "10" => Some("10"),
+            "12" => Some("12"),
+            "14" => Some("14"),
+            _ => None,
+        }),
+        ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
+            "mini" => Some("mini"),
+            "1" | "medium" => Some("medium"),
+            _ => None,
+        }),
+        ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
+        ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
+            "top-right" => Some("top-right"),
+            "bottom-left" => Some("bottom-left"),
+            "bottom-right" => Some("bottom-right"),
+            _ => None,
+        }),
+        ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
+            "0" => Some("0"),
+            "25" => Some("25"),
+            "75" => Some("75"),
+            "100" => Some("100"),
+            _ => None,
+        }),
+        ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
+            "50" => Some("50"),
+            "60" => Some("60"),
+            "70" => Some("70"),
+            "80" => Some("80"),
+            "90" => Some("90"),
+            "110" => Some("110"),
+            "120" => Some("120"),
+            "130" => Some("130"),
+            "140" => Some("140"),
+            "150" => Some("150"),
+            _ => None,
+        }),
+        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
+            "plum" => Some("plum"),
+            "graphite" => Some("graphite"),
+            "navy" => Some("navy"),
+            "petrol" => Some("petrol"),
+            "forest" => Some("forest"),
+            "wine" => Some("wine"),
+            "violet" => Some("violet"),
+            "brown" => Some("brown"),
+            "midnight" => Some("midnight"),
+            _ => None,
+        }),
+    ];
+    for (key, var, to) in vars {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        if let Some(to) = value(key).as_deref().and_then(to) {
+            // SAFETY: at the start, before any thread of ours reads the environment.
+            unsafe { std::env::set_var(var, to) };
+            larp_hle::settings::set_by_menu(var);
+            println!("settings       menu: {var}={to}");
+        }
     }
 }

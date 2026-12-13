@@ -2,13 +2,13 @@
 
 This document lists the specific changes and differences on the **`rt-off`** branch of **`larp-amd-rdna1`** compared to its upstream base and ported/merged projects:
 
-- **Direct upstream base:** [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) **`amd-4.6.1`** (commit `6b5c936`), itself forked from [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) and [larpcity/larp](https://github.com/larpcity/larp).
+- **Direct upstream base:** [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) **`amd-4.7.3`** (commit `3b762b7`), based on `larp 1.3`.
 - **Ported / adapted concepts:** Mode A no-RT shadow-ray replacement & screen-space ambient/reflection/haze stand-in adapted from `VIctory-RDNA1-Hybrid` / `VIctory-xmem` and redesigned for `larp-amd`'s DXIL emitter, D3D12 command recorder, and Wave64 RDNA 1 GPU execution.
-- **Sibling branch:** `rt-off-xmem` (merges `DekompileDisDih/larp-xmem 1.6.1` / `larpcity/larp v1.3.0` + this RDNA 1 compatibility layer).
+- **Sibling active branches:** `rt-off-freaky` (`freaky-larp 3.0.6`) and `rt-off-vodka` (`skuza-oss/vodka` + `VGLALALA/vodka-rdna`).
 
 ---
 
-## 1. Changes Over Upstream `iceboerg00/larp-amd` (`amd-4.6.1`, `6b5c936`)
+## 1. Changes Over Upstream `iceboerg00/larp-amd` (`amd-4.7.3`, `3b762b7`)
 
 AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack three hardware D3D12 capabilities required by Xbox Series titles: **SM 6.6 Mesh Shaders**, **`SV_Barycentrics`**, and **DXR Tier 1.1 inline ray tracing**. `rt-off` bridges all three automatically while leaving RDNA 2 / 3 / 4, NVIDIA, and Intel GPUs on their native hardware paths.
 
@@ -62,24 +62,23 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
   - Adds branch provenance manifest (`version.toml`) for manual single-tag release packaging, agent upstream-update & versioning guide (`AGENTS.md`), RDNA 1 documentation + hardware test table, and per-commit changelog from `2026.12.06-amd-4.3-test1` onwards.
 
 ### Ported from [MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe) (GPL-3.0-or-later)
-- **`crates/larp-gpu/src/residency.rs`**, **`heaps.rs`**, **`resource.rs`**, **`host.rs`**: Sets D3D12 residency priorities (`ID3D12Device1::SetResidencyPriority`, `LARP_RESIDENCY_PRIORITY`, on by default): `Critical` (`HIGH`) for committed render targets, depth textures/twins, and card heaps; `Elevated` for UAV/mapped card buffers; `Low` for upload/readback/shared heaps so WDDM evicts cold streamed textures before hot targets on 8 GB GPUs.
-- **`crates/larp-gpu/src/copyheaps.rs`**, **`cardmem.rs`**, **`host.rs`**, **`shadow.rs`**: Packs small (≤64 KiB) `owned_copy` and `uploaded_copy` host buffers into shared 256 KiB D3D12 heaps on AMD GPUs under 17 GiB VRAM budget (`LARP_PACK_COPIES=1|0`), eliminating AMD's 256 KiB minimum committed-buffer alignment waste (~1 GB VRAM saved on 8 GB cards).
-- **`crates/larp-gpu/src/ownedslab.rs`**, **`shadow.rs`**: Opt-in shared 16 MiB slabs for owned GPU copies (`LARP_OWNED_SLAB=1`, off by default on AMD for stability).
 - **`crates/larp-gpu/src/memory_saver.rs`**, **`host.rs`**: Automatically shortens idle system-RAM shadow eviction timeouts (`[5s, 3s, 2s]`) on PCs with ≤24 GiB installed RAM (`LARP_MEMORY_SAVER=auto|1|0`).
 - **`crates/larp-gpu/src/nodof.rs`**, **`pipeline.rs`**: Optional GFX10 binary circle-of-confusion clamp patch (`LARP_DOF=off` / `LARP_NO_DOF=1`; stock DoF kept on by default) to disable depth-of-field blur cleanly for extra FPS.
-- **`crates/larp-gpu/src/display_awake.rs`**, **`host.rs`**: Keeps display/system awake (`SetThreadExecutionState`) only while the game window is foregrounded and visible.
+- *(Note: `residency.rs`, `ownedslab.rs`, kept-mip VRAM capping, and display keep-awake are now provided natively by upstream `amd-4.7.3`.)*
 
 ### RDNA 1 device-removal hardening (from tester DRED reports)
 - **`crates/larp-shader/src/emit/mod.rs`**: Adds pixel programs `398971d1222d8f95` (DRED: hang in an indirect mesh-fallback draw, list stopped at command 275 of 385, native Windows RX 5700 XT) and `19acd330dacc8f32` (learned on a second RX 5700 XT PC) to `DEFAULT_NO_LIVE_QUADS`, so they translate in the safer form from the first start instead of crashing once to learn it.
 
 ---
 
-## 2. Preserved from Upstream `iceboerg00/larp-amd` (`amd-4.6.1`)
+## 2. Preserved from Upstream `iceboerg00/larp-amd` (`amd-4.7.3`)
 
-All upstream `larp-amd 4.6.1` features remain intact on `rt-off`:
+All upstream `larp-amd 4.7.3` (`3b762b7`) features remain intact on `rt-off`:
+- New `larp 1.3` graphics layer & shader translator (`bitcode/loops.rs`, `by_hash/code.rs`, `larp-deflate`, `larp-opus`, `mimalloc`, `ownedslab.rs`, `residency.rs`, `texevents.rs`, `framewarp.rs`, native display keep-awake, low-memory pipeline build fix).
+- `amd-4.7.1` fix keeping AMD `first-lane` reads and non-uniform heap handle marks intact through the new translator clean-up (fixes RX 6000 / RDNA world-entry device-removed page faults).
 - Linux/Wine/RADV `LARP_NO_LIVE_QUADS=0` default on AMD (fixes coloured spots on lights/glass under RADV).
 - Automatic game TAA bypass under FSR (`LARP_UPSCALER_TAA`) and auto-lowered stream budget on `< 10 GiB` VRAM cards.
-- AMD Windows RX 6000 / Adrenalin workarounds (`amdgen`, `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`, BVH atomic fences), AMD Anti-Lag 2, FSR & XeSS frame generation, Hor+ ultrawide, and `larp-amd 4.6.1`'s 5 GPU/CPU submission optimizations.
+- AMD Windows RX 6000 / Adrenalin workarounds (`amdgen`, `LARP_HEAP_FIRST_LANE`, `LARP_HEAP_NONUNIFORM`, BVH atomic fences), AMD Anti-Lag 2, FSR & XeSS frame generation, and Hor+ ultrawide.
 
 ---
 

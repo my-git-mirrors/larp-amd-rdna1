@@ -129,30 +129,36 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    /// `Host::submit`'s own guard: its end is the end of the submission's last stage.
+    submission: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, submission: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, submission: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    crate::hitch::stage(Place::Lock as usize);
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, submission: true };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, submission: true }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.submission {
+            crate::hitch::stage_end();
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +173,8 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    // What a long frame's submissions stood in (`crate::hitch`), in every build.
+    crate::hitch::stage(place as usize);
     if !larp_tracy::ON {
         return;
     }

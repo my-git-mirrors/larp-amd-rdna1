@@ -451,6 +451,7 @@ fn visit_shaders<'a>(bytes: &'a [u8], mut visit: impl FnMut(blake3::Hash, &'a [u
     }
     let mut at = Reader(&bytes[SHADERS_TAG.len()..]);
     let mut whole = SHADERS_TAG.len();
+    let mut slices: Vec<&[u8]> = Vec::new();
     while let Some(container) = at.u32().and_then(|len| at.bytes(len as usize)) {
         whole += 4 + container.len();
         visit(blake3::hash(container), container);
@@ -862,7 +863,13 @@ mod tests {
         let (dir, out) = (std::path::PathBuf::from(dir), std::path::PathBuf::from(out));
         std::fs::create_dir_all(&out).unwrap();
         set_host_amd(true);
-        set_host_rdna2(false);
+        // LARP_DUMP_RDNA2=1 translates as on an RX 6000 (RDNA 2: its heap-index and view forms), to
+        // compile them for gfx1030 where no such card is at hand.
+        let rdna2 = std::env::var_os("LARP_DUMP_RDNA2").is_some();
+        set_host_rdna2(rdna2);
+        if rdna2 {
+            println!("translating as on an RDNA 2 host");
+        }
         // LARP_DUMP_WAVE=32 translates as with `wave_lanes = 32` (the RX 9000 workaround).
         let wave = std::env::var("LARP_DUMP_WAVE").ok().and_then(|w| w.trim().parse::<u32>().ok()).unwrap_or(64);
         set_host_max_wave(wave);

@@ -1,176 +1,135 @@
-//! Video memory residency priorities (`ID3D12Device1::SetResidencyPriority`,
-//! upstream #1450).
-//! Ported from `MrEikka/jaxe` (GPL-3.0-or-later).
+//! Residency priorities of the card memory the layer makes.
 //!
-//! Every heap and committed resource starts at `D3D12_RESIDENCY_PRIORITY_NORMAL`.
-//! When the card's memory runs short (8 to 12 GB cards), the system's video
-//! memory manager then treats render targets, depth buffers and the layer's
-//! card heaps like cold streamed textures or upload memory, and may page a
-//! target out to the PC's memory, which every later frame pays for. The
-//! tiers below, all in D3D12's guaranteed range (`LOW` to `HIGH`; `MAXIMUM`
-//! is not guaranteed everywhere):
+//! Past its budget, the system moves allocations of the process out of the
+//! card's memory into the PC's, and the card then reads them over the bus.
+//! Without a priority the system has no way to tell a render target the
+//! next pass writes from a streamed texture no draw has read for a minute,
+//! and it may move either. `ID3D12Device1::SetResidencyPriority` tells it
+//! which to keep: the system moves allocations of lower priority first.
 //!
-//! - [`Priority::Critical`] (`HIGH`): committed render targets, depth
-//!   textures and their twins, and the card heaps of placed buffers.
-//! - [`Priority::Elevated`] (between `NORMAL` and `HIGH`): textures and
-//!   buffers shaders write, and buffers in the card's memory the CPU maps.
-//! - default `NORMAL`, untouched: read-only and streamed textures, so the
-//!   system trims cold textures before hot targets.
-//! - [`Priority::Low`] (`LOW`): upload, read-back and shared system memory.
+//! What every frame reads or writes is given [`HIGH`]: the alias pool's
+//! heaps (render targets and the textures of the title's passes), the
+//! title's texture objects, the fed graphics heap, binding's scratch and
+//! tables, and what frame generation and sharpening make. Everything else
+//! (streamed textures, geometry, host copies of title memory, ray tracing)
+//! keeps the default, normal. Diagnostics' memory is given low priority.
+//! A priority is set once, where the object is counted
+//! (`crate::hostmem::committed`, `crate::hostmem::heap`), and only for
+//! objects in the card's memory: objects that own their memory (heaps and
+//! committed resources), never placed resources.
 //!
-//! On by default; `LARP_RESIDENCY_PRIORITY=0` (or off/false/no) turns it off.
+//! Only the order of demotion changes: nothing is made, dropped or kept
+//! that would not be otherwise, and a priority changes nothing while the
+//! process is within its budget. The textures D3D12 Memory Allocator places
+//! (`crate::texheap`) are not counted here and keep the default.
+//!
+//! `LARP_RESIDENCY_PRIORITY=0` (or `off`) sets none, as before.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESIDENCY_PRIORITY, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Device, ID3D12Device1,
-    ID3D12Heap, ID3D12Pageable, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-/// Halfway between `D3D12_RESIDENCY_PRIORITY_NORMAL` (`0x7800_0000`) and
-/// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
-const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
+use crate::hostmem::{Place, Pool};
 
-/// A residency tier for a committed resource or a heap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Priority {
-    Critical,
-    Elevated,
-    Low,
-}
+/// The priority of what every frame uses. Above it the system's
+/// documentation advises against (`MAXIMUM` is not guaranteed).
+const HIGH: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_HIGH;
+/// The priority of memory the game can do without.
+const LOW: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY_LOW;
 
-impl Priority {
-    const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
-        match self {
-            Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
-            Self::Elevated => PRIORITY_ELEVATED,
-            Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
-        }
+/// The priority of `pool`'s memory in the card, or `None` for the default
+/// (normal, no call).
+pub(crate) fn of(pool: Pool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+    match pool {
+        Pool::AliasPool | Pool::Textures | Pool::FedHeap | Pool::Bind | Pool::FrameGen | Pool::Sharpen => Some(HIGH),
+        Pool::Diagnostics => Some(LOW),
+        Pool::Streamed
+        | Pool::RayReconstruction
+        | Pool::Copies
+        | Pool::Geometry
+        | Pool::RayTracing
+        | Pool::Upload
+        | Pool::ReadBack => None,
     }
 }
 
-/// Cleared once the runtime says it has no `ID3D12Device1` or no
-/// `SetResidencyPriority`.
-static SUPPORTED: AtomicBool = AtomicBool::new(true);
-
-fn flag_on(value: Option<&str>) -> bool {
-    value.map(str::trim).is_none_or(|v| {
-        v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false") && !v.eq_ignore_ascii_case("no")
-    })
-}
-
-/// Whether the priorities are set (`LARP_RESIDENCY_PRIORITY`, on unless 0).
-fn enabled() -> bool {
+/// Whether priorities are set (`LARP_RESIDENCY_PRIORITY`).
+fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var("LARP_RESIDENCY_PRIORITY").ok().as_deref());
-        tracing::info!(on, "residency: card memory priorities by kind (LARP_RESIDENCY_PRIORITY)");
-        on
-    })
+    crate::perf_flags::env_bool(&ON, "LARP_RESIDENCY_PRIORITY", "residency priorities of the card memory the frame uses")
 }
 
-/// The tier of a committed texture by its `D3D12_RESOURCE_FLAGS`, `None` to
-/// leave a read-only or streamed texture at the default.
-pub(crate) fn for_texture_flags(flags: u32) -> Option<Priority> {
-    const ALLOW_RENDER_TARGET: u32 = 0x1;
-    const ALLOW_DEPTH_STENCIL: u32 = 0x2;
-    const ALLOW_UNORDERED_ACCESS: u32 = 0x4;
-    if flags & (ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL) != 0 {
-        Some(Priority::Critical)
-    } else if flags & ALLOW_UNORDERED_ACCESS != 0 {
-        Some(Priority::Elevated)
-    } else {
-        None
-    }
-}
+/// Objects given a priority, and calls that failed.
+static SET: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
 
-/// Sets the priority of a committed resource (never a placed one: set its
-/// heap's, [`set_heap`]).
-pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+/// Gives `object` (a heap or a committed resource, just made for `pool`
+/// at `place`) its pool's priority, if it has one and lies in the card.
+pub(crate) fn set(object: &ID3D12Object, pool: Pool, place: Place) {
+    if place != Place::Card {
         return;
     }
-    if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
-}
-
-/// Sets the priority of a heap, for every resource placed in it.
-pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Priority) {
-    if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
+    let Some(priority) = of(pool) else { return };
+    if !on() {
         return;
     }
-    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
-    }
-}
-
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) {
-    let Ok(device1) = device.cast::<ID3D12Device1>() else {
-        if SUPPORTED.swap(false, Ordering::Relaxed) {
-            tracing::info!("residency: no ID3D12Device1; the default priorities stay");
-        }
+    let Some(host) = crate::host::host() else { return };
+    let (Ok(device), Ok(pageable)) = (host.device.cast::<ID3D12Device1>(), object.cast::<ID3D12Pageable>()) else {
+        failed(pool, "no ID3D12Device1 or not a pageable object");
         return;
     };
-    let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
-    // SAFETY: one live object and one priority, as the counts say.
-    match unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
-        Ok(()) => {}
-        Err(e) if e.code() == E_NOTIMPL || e.code() == E_NOINTERFACE => {
-            if SUPPORTED.swap(false, Ordering::Relaxed) {
-                tracing::info!(error = %e, "residency: SetResidencyPriority not supported; the default priorities stay");
+    // SAFETY: one live pageable object of this device and its priority.
+    match unsafe { device.SetResidencyPriority(1, &Some(pageable), &priority) } {
+        Ok(()) => {
+            if SET.fetch_add(1, Relaxed) == 0 {
+                tracing::info!(
+                    "residency priority: the card memory every frame uses (alias pool, texture objects, fed heap, \
+                     binding, frame generation, sharpening) is kept in the card ahead of the rest when the system \
+                     moves memory out (LARP_RESIDENCY_PRIORITY=0 turns it off)"
+                );
             }
         }
-        Err(e) => {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::debug!(error = %e, ?priority, "residency: SetResidencyPriority failed (said once)");
-            }
-        }
+        Err(e) => failed(pool, &e.to_string()),
     }
+}
+
+/// Counts a failure and says the first.
+fn failed(pool: Pool, why: &str) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    FAILED.fetch_add(1, Relaxed);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(pool = pool.name(), why, "residency priority: not set (said once; counted)");
+    }
+}
+
+/// Objects given a priority so far, and those whose call failed.
+pub(crate) fn counts() -> (u64, u64) {
+    (SET.load(Relaxed), FAILED.load(Relaxed))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Priority, flag_on, for_texture_flags};
-    use windows::Win32::Graphics::Direct3D12::{
-        D3D12_RESIDENCY_PRIORITY_MAXIMUM, D3D12_RESIDENCY_PRIORITY_MINIMUM, D3D12_RESIDENCY_PRIORITY_NORMAL,
-    };
+    use super::*;
 
     #[test]
-    fn on_unless_turned_off() {
-        assert!(flag_on(None));
-        assert!(flag_on(Some("1")));
-        assert!(flag_on(Some("")));
-        for off in ["0", "off", "OFF", "false", "no", " 0 ", "off\r\n"] {
-            assert!(!flag_on(Some(off)), "{off:?}");
+    fn every_frame_pools_are_high_and_the_rest_default() {
+        for pool in crate::hostmem::POOLS {
+            let want = match pool {
+                Pool::AliasPool | Pool::Textures | Pool::FedHeap | Pool::Bind | Pool::FrameGen | Pool::Sharpen => {
+                    Some(D3D12_RESIDENCY_PRIORITY_HIGH)
+                }
+                Pool::Diagnostics => Some(D3D12_RESIDENCY_PRIORITY_LOW),
+                _ => None,
+            };
+            assert_eq!(of(pool), want, "{pool:?}");
         }
     }
 
     #[test]
-    fn tiers_in_order_within_the_guaranteed_range() {
-        let [min, low, normal, elevated, critical, max] = [
-            D3D12_RESIDENCY_PRIORITY_MINIMUM,
-            Priority::Low.raw(),
-            D3D12_RESIDENCY_PRIORITY_NORMAL,
-            Priority::Elevated.raw(),
-            Priority::Critical.raw(),
-            D3D12_RESIDENCY_PRIORITY_MAXIMUM,
-        ]
-        .map(|p| p.0 as u32);
-        assert!(min < low && low < normal && normal < elevated && elevated < critical && critical < max);
-    }
-
-    #[test]
-    fn texture_tiers() {
-        assert_eq!(for_texture_flags(0), None);
-        assert_eq!(for_texture_flags(0x8), None);
-        assert_eq!(for_texture_flags(0x1), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x2 | 0x4), Some(Priority::Critical));
-        assert_eq!(for_texture_flags(0x4), Some(Priority::Elevated));
+    fn high_stays_below_maximum() {
+        assert!(HIGH.0 < D3D12_RESIDENCY_PRIORITY_MAXIMUM.0);
+        assert!(LOW.0 < D3D12_RESIDENCY_PRIORITY_NORMAL.0);
     }
 }

@@ -18,7 +18,7 @@
 //! for it since the target's last present.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -79,10 +79,31 @@ static HUD_NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// The textures the copies go to in turn (a present reads one while later
 /// lists may already be recorded), with their size and format.
+/// Textures in the ring the copies go into.
+const HUD_RING: usize = 6;
+
 struct HudlessTextures {
     size: [u32; 2],
     format: i32,
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; HUD_RING],
+    /// Each texture's lease ([`lease`]): alive while a frame generation list
+    /// that reads the texture may not have run yet; not written over then.
+    leases: [Weak<()>; HUD_RING],
+}
+
+/// A lease on `texture`, one of the ring's, for frame generation's list that
+/// reads it: until the lease is dropped (with what that list keeps, once it
+/// has run), no later copy is written into the texture. Without it, a copy
+/// left the ring's books at the present, on the CPU, and recording threads
+/// running ahead could write the next copies into it while the card still
+/// read it (larpcity #4335).
+pub(crate) fn lease(texture: &ID3D12Resource) -> Option<Arc<()>> {
+    let mut slot = lock(&HUD_TEXTURES);
+    let ring = slot.as_mut()?;
+    let at = ring.textures.iter().position(|t| t.as_raw() == texture.as_raw())?;
+    let lease = ring.leases[at].upgrade().unwrap_or_else(|| Arc::new(()));
+    ring.leases[at] = Arc::downgrade(&lease);
+    Some(lease)
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
@@ -232,13 +253,15 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let textures = (0..4)
+        // Textures a lease still holds stay alive in the lists that keep them.
+        let textures = (0..HUD_RING)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect::<Option<Vec<_>>>()?;
-        let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
-        *slot = Some(HudlessTextures { size, format: format.0, textures });
+        let textures: [ID3D12Resource; HUD_RING] = textures.try_into().ok()?;
+        *slot = Some(HudlessTextures { size, format: format.0, textures, leases: std::array::from_fn(|_| Weak::new()) });
     }
-    let textures = &slot.as_ref()?.textures;
+    let ring = slot.as_ref()?;
+    let textures = &ring.textures;
     // A texture a copy still to be presented names is not written over.
     let pending = lock(&HUD_PENDING);
     let submitted = lock(&HUD_SUBMITTED);
@@ -246,9 +269,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         let at = t.as_raw() as usize;
         pending.iter().chain(submitted.iter()).any(|c| c.texture.as_raw() as usize == at)
     };
-    for i in 0..4 {
-        let pick = (id as usize + i) % 4;
-        if !busy(&textures[pick]) {
+    let leased = |i: usize| ring.leases[i].strong_count() > 0;
+    for i in 0..HUD_RING {
+        let pick = (id as usize + i) % HUD_RING;
+        if !busy(&textures[pick]) && !leased(pick) {
             return Some(textures[pick].clone());
         }
     }
@@ -303,16 +327,22 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         *report = Some(now);
         drop(report);
         let take = |n: usize| HUD_COUNTS[n].swap(0, Ordering::Relaxed);
-        tracing::debug!(
-            copies = take(HUD_COPIES),
-            tagged = take(HUD_TAGGED),
-            missing = take(HUD_MISSING),
-            composites = take(HUD_COMPOSITES),
-            again = take(HUD_AGAIN),
-            others = take(HUD_OTHERS),
-            busy = take(HUD_BUSY),
-            "frame generation: hudless copies, last ten seconds"
-        );
+        let (copies, tagged, missing) = (take(HUD_COPIES), take(HUD_TAGGED), take(HUD_MISSING));
+        let (composites, again, others, busy) = (take(HUD_COMPOSITES), take(HUD_AGAIN), take(HUD_OTHERS), take(HUD_BUSY));
+        // Said while frame generation runs: a present without its copy is one whose interface is
+        // generated with the scene (the title's interface warps in the generated pictures).
+        if tagged + missing > 0 {
+            tracing::info!(
+                copies,
+                tagged,
+                missing,
+                composites,
+                again,
+                others,
+                busy,
+                "frame generation: the colour without the interface, last ten seconds (tagged: presents that had it, missing: those that had none)"
+            );
+        }
     }
     first.map(|c| c.texture)
 }

@@ -57,6 +57,17 @@ fn main() {
         println!("cargo:rustc-env=LARP_VERSION={version}");
     }
     replacements();
+    build_id();
+}
+
+/// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
+/// and a per-build nonce; `dev` otherwise) as `BUILD_ID` in `main.rs`. The
+/// release script looks for that exact text in the executable it packages,
+/// so it cannot ship an executable left over from an earlier build.
+fn build_id() {
+    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
+    let id = std::env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -112,9 +123,13 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, position_counts: bool) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
+    let mut command = Command::new(dxc);
+    if position_counts {
+        command.arg("-DLARP_RT_POSITION_COUNTERS=1");
+    }
+    let run = command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
@@ -141,6 +156,8 @@ fn replacements() {
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let diagnostics = out.join("diagnostics");
+    std::fs::create_dir_all(&diagnostics).unwrap_or_else(|e| panic!("{}: {e}", diagnostics.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
@@ -168,12 +185,34 @@ fn replacements() {
             }
             continue;
         }
-        let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
+        let mut build = |dir: &Path, position_counts| {
+            let to = dir.join(format!("{name}.dxil"));
+            if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+                return;
+            }
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, position_counts) {
+                failed.push(e);
+            }
+        };
+        build(&out, false);
+        // Keep both forms in the distribution. A normal and a diagnostics
+        // player can then share one replacement folder, in either build order.
+        if std::fs::read_to_string(path.with_extension("views"))
+            .is_ok_and(|text| text.lines().any(|line| {
+                let fields = line.split('#').next().unwrap_or_default();
+                fields.split_whitespace().last() == Some("positions")
+            }))
+        {
+            build(&diagnostics, true);
+        } else {
+            // An incremental build can lose its positions declaration. Remove
+            // the old variant before a diagnostics player can select it.
+            let stale = diagnostics.join(format!("{name}.dxil"));
+            if let Err(e) = std::fs::remove_file(&stale)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(format!("{}: {e}", stale.display()));
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));

@@ -12,8 +12,9 @@ Each branch maintains its own `version.toml` manifest and `CHANGES.md` detailing
 
 | Branch | Base (`larpcity/larp`) | Merged Project | Best For |
 |---|---|---|---|
-| **`rt-off`** *(default, active)* | `1.2` (`6b5c936`) | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) `4.6.1` | **Windows & baseline stability** — full `larp-amd 4.6.1` AMD/Adrenalin suite (`amdgen`, Anti-Lag 2, RX 6000 workarounds) + 4-pillar RDNA 1 no-RT layer + `MrEikka/jaxe` 8 GB VRAM residency/heap-packing/RAM/DoF/awake ports. See [CHANGES.md](CHANGES.md). |
-| **`rt-off-freaky`** *(active)* | `1.3.0` (`c9aa30a`) | [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) `2.1.1` | **Recommended for Linux / RADV & max FPS** — `larp v1.3.0`, `mimalloc`, `larp-recomp`, direct ReBAR `GPU_UPLOAD` writes (`LARP_REBAR_FED_HEAP`, `LARP_REBAR_BUFOBJ`, `LARP_REBAR_TAKEN`), static-sampler PSO caching, Wine+AMD allocator/alias fixes, `2560x1080` ultrawide, photo mode, offline DLC licenses, `MrEikka/jaxe` VRAM/RAM/DoF/awake ports + 4-pillar RDNA 1 no-RT layer. |
+| **`rt-off`** *(default, active)* | `1.3` (`3b762b7`) | [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) `4.7.3` | **Windows & baseline stability** — full `larp-amd 4.7.3` AMD/Adrenalin suite (`amdgen`, `first-lane` heap-handle fix, Anti-Lag 2, RX 6000 workarounds, `ownedslab`, `residency`, native display keep-awake) + 4-pillar RDNA 1 no-RT layer + `MrEikka/jaxe` `memory_saver`/`nodof` ports + RDNA 1 DRED `DEFAULT_NO_LIVE_QUADS` fixes. See [CHANGES.md](CHANGES.md). |
+| **`rt-off-freaky`** *(active)* | `1.3` (`31b1f12`) | [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) `3.0.6` | **Recommended for Linux / RADV & max FPS** — `freaky-larp 3.0.6`, `mimalloc`, `larp-recomp`, deferred thin command lists (`LARP_DEFER_LISTS`), direct ReBAR `GPU_UPLOAD` writes, FSR pre-exposure & FSR 3.1 pin fixes, `2560x1080` ultrawide, photo mode, offline DLC licenses + 4-pillar RDNA 1 no-RT layer. |
+| **`rt-off-vodka`** *(active)* | `1.3` (`1891845`) | [skuza-oss/vodka](https://github.com/skuza-oss/vodka) `0.7.0+` + [VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna) | **Latest `vodka` + Radeon shader/hang fixes** — `vodka` (`#1158` sunlight branch fold, `#1159` R32_UINT shadow classifier flags, `#1161` RDNA 2 glass prepass skip, `#1634` `LARP_COPY_SLAB`) + `vodka-rdna` AMD/RADV hang & DCC/HTILE fixes + 4-pillar RDNA 1 no-RT layer. |
 | `rt-off-xmem` *(legacy)* | `1.3.0` (`437167f`) | [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) `1.6.1` | Superseded by `rt-off-freaky` (which continues `larp-xmem 1.6.1`). |
 
 ---
@@ -27,8 +28,9 @@ larp-amd-rdna1_v<fork>_<branch>_<merged><merged_ver>_<base><base_ver>_<short_sha
 ```
 
 Examples:
-- `larp-amd-rdna1_v0.3.0_rt-off_amd4.6.1_larp1.2_<sha>.zip`
-- `larp-amd-rdna1_v0.3.0_rt-off-freaky_freaky2.1.1_larp1.3.0_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0-testfix.1_rt-off_amd4.7.3_larp1.3_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0-testfix.1_rt-off-vodka_vodka0.7.0_larp1.3_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0_rt-off-freaky_freaky3.0.6_larp1.3_<sha>.zip`
 
 Each archive ships with `bin/larp.exe` (with the build version embedded into `play.log` and the title bar), matching `bin/shader-replace/`, `version.toml`, `BUILD.txt`, `CHANGES.md`, `README.md`, and `LICENSE`.
 
