@@ -105,7 +105,7 @@ fn main() {
     if !sse41.is_empty() {
         let mut b = cc::Build::new();
         setup(&mut b);
-        if msvc && !b.get_compiler().is_like_clang_cl() {
+        if msvc && b.get_compiler().is_like_msvc() && !b.get_compiler().is_like_clang_cl() {
             common.extend(sse41);
         } else {
             b.flag("-msse4.1").files(&sse41).compile("larp_opus_sse41");
@@ -114,7 +114,7 @@ fn main() {
     if !avx2.is_empty() {
         let mut b = cc::Build::new();
         setup(&mut b);
-        if msvc {
+        if msvc && b.get_compiler().is_like_msvc() {
             b.flag("/arch:AVX2");
         } else {
             b.flag("-mavx2").flag("-mfma").flag("-mavx");

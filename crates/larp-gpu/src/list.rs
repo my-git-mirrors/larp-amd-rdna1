@@ -198,14 +198,27 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+/// The host list behind a title list without flushing queued mesh draws.
+fn raw_host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
+}
+
+/// The host list behind a title list, if there is a host GPU. Flushes any
+/// queued deferred mesh-fallback batch first so barriers, clears, copies,
+/// queries, waits, and closes execute strictly after queued mesh draws.
+pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let this = thin::for_external(this);
+    let host = raw_host_list(this)?;
+    // SAFETY: the title passes one of our lists.
+    let state = unsafe { &(*this.cast::<List>()).state };
+    let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+    s.flush_mesh_batch(host);
+    Some(host)
 }
 
 /// All the host lists a closed title list was recorded into, in order: its
@@ -254,6 +267,7 @@ pub(crate) fn with_recording<R>(
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.flush_mesh_batch(host);
     Some(f(host, &mut state))
 }
 
@@ -447,10 +461,11 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    {
+        let mut s = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.flush_mesh_batch(current);
+        s.flush_kept(current);
+    }
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -543,10 +558,11 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    {
+        let mut s = list.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.flush_mesh_batch(current);
+        s.flush_kept(current);
+    }
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -2220,10 +2236,16 @@ mod state {
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_state(this, |_, s| s.set_quad_mask(mask));
+        with_state(this, |list, s| {
+            s.flush_mesh_batch(list);
+            s.set_quad_mask(mask);
+        });
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |list, s| {
+            s.flush_mesh_batch(list);
+            s.set_heaps(items(heaps, count));
+        });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");

@@ -1,5 +1,14 @@
 # Changelog
 
+## [v0.3.0] – 2026-12-13 (`rt-off-vodka`)
+
+- Initial `rt-off-vodka` branch based on `skuza-oss/vodka` `v0.7.0` (`ad61e45`)
+- Ported AMD/RADV fixes from `VGLALALA/vodka-rdna` `v1.3.0..v1.3.1` (`91aa79c`, `6b35050`, `50865a8`, `1d86ea3`): AMD fast-FP off by default, negated-branch fold, `LARP_CLASSIFIER_UINT`, RADV wave64 facial animation fix, `slotfree` release hold + `t255` CBV guard, repeated-branch fold, RDNA 2 glass prepass exclusion
+- Added full 4-pillar AMD RDNA 1 no-RT compatibility layer (mesh-as-compute + 3-phase batching, `SV_Barycentrics` approx/GS fallback, 5 embedded `-DLARP_NO_RT=1` shadow shaders + 9 `ambient.rs` lighting/reflection/haze hooks, FSR typeless depth fix)
+- Added `version.toml`, `CHANGES.md`, `AGENTS.md`, and updated `README.md`
+
+---
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

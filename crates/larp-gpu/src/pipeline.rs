@@ -77,6 +77,16 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program lowered as compute + passthrough VS (hosts without mesh shaders).
+    mesh_fallback: OnceLock<Option<TranslatedMeshFallback>>,
+    /// Hook role for the no-RT screen-space indirect-lighting stand-in (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
+}
+
+/// Mesh-as-compute fallback translation of a mesh shader.
+pub(crate) struct TranslatedMeshFallback {
+    pub(crate) compute: Translated,
+    pub(crate) fallback: larp_shader::emit::MeshFallback,
 }
 
 impl std::fmt::Debug for Shader {
@@ -175,6 +185,7 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
         Entry::Vacant(entry) => {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let ambient = crate::ambient::role(&bytes);
             let shader = Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
@@ -185,6 +196,8 @@ fn shared_shader(stage: &'static str, full: blake3::Hash, bytes: Cow<'_, [u8]>) 
                 compile_started: Default::default(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                mesh_fallback: OnceLock::new(),
+                ambient,
             });
             entry.insert(Arc::clone(&shader));
             shader
@@ -526,6 +539,34 @@ impl Shader {
             },
         )
     }
+
+    /// Mesh-as-compute + passthrough VS fallback for GPUs without hardware mesh shaders.
+    pub(crate) fn mesh_fallback(&self) -> Option<&TranslatedMeshFallback> {
+        self.mesh_fallback
+            .get_or_init(|| {
+                if self.stage != "mesh" {
+                    return None;
+                }
+                let zone = larp_tracy::zone!("shader translation (mesh fallback)", "{}", self.hash);
+                crate::descriptor::host::probe_view_limit();
+                let c = larp_shader::Container::parse(&self.container).ok()?;
+                let programs = match c.part(larp_shader::FourCC::DXIL) {
+                    Some(part) => larp_shader::native_programs(part.data).ok()?,
+                    None => Vec::new(),
+                };
+                let fb = match crate::shader_cache::host_mesh_fallback(&self.container) {
+                    Ok(fb) => fb,
+                    Err(e) => {
+                        tracing::warn!(hash = %self.hash, error = %e, "mesh fallback: does not translate");
+                        return None;
+                    }
+                };
+                drop(zone);
+                let compute = native_half(fb.compute.clone(), programs);
+                Some(TranslatedMeshFallback { compute, fallback: fb })
+            })
+            .as_ref()
+    }
 }
 
 /// Sheds one translation slot's DXIL only when `reload` reproduces the held bytes (persisted in the shader cache). Never touches the container.
@@ -593,7 +634,11 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let first_dxil = first.dxil_bytes(false, false)?;
+    let first_dxil = if first.stage == "mesh" && !crate::host::host().is_some_and(|h| h.mesh_shaders()) {
+        Arc::from(first.mesh_fallback()?.fallback.vertex.dxil.as_slice())
+    } else {
+        first.dxil_bytes(false, false)?
+    };
     let mut host = match larp_shader::emit::quad_mask_ps(&first_dxil) {
         Ok(host) => host,
         Err(e) => {
@@ -625,6 +670,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         compile_started: Default::default(),
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        mesh_fallback: OnceLock::new(),
+        ambient: None,
     }))
 }
 

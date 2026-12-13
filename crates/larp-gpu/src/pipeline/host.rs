@@ -11,7 +11,7 @@ use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
+use larp_shader::emit::{MESH_COMPUTE_SPACES, MESH_OUT_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use larp_shader::emit::host::PipelineDesc;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -570,6 +570,8 @@ pub(crate) struct Stage {
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
+    /// Stage 0 of a mesh-as-compute fallback pipeline (`Shader::mesh_fallback`).
+    pub(crate) mesh_fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -722,6 +724,13 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
+        if self.mesh_fallback {
+            return &self
+                .shader
+                .mesh_fallback()
+                .expect("host mesh fallback pipelines are made from translated mesh shaders")
+                .compute;
+        }
         if self.quad {
             self.shader.quad_translated()
         } else if self.fallback {
@@ -731,6 +740,20 @@ impl Stage {
         }
         .expect("host pipelines are made from translated shaders")
     }
+}
+
+/// Mesh-as-compute fallback state for GPUs without hardware mesh shaders (e.g. RDNA 1).
+pub(crate) struct MeshFallback {
+    pub(crate) compute: ID3D12PipelineState,
+    pub(crate) layout: larp_shader::emit::MeshLayout,
+    /// Root parameters of `u0`-`u2` in `MESH_OUT_SPACE` for the compute stage.
+    pub(crate) outputs: [u32; 3],
+    /// Root parameters of `t0`-`t2` in `MESH_OUT_SPACE` for the passthrough vertex stage.
+    pub(crate) inputs: [u32; 3],
+    /// Draw unindexed (3 vertices per primitive) when per-primitive outputs or synth barycentrics exist.
+    pub(crate) expanded: bool,
+    /// Multi-record indirect command signatures.
+    pub(crate) signatures: Option<crate::mesh_indirect::Signatures>,
 }
 
 /// Allocated once per host PSO only when tracing is enabled. First use is
@@ -795,6 +818,8 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Present when a mesh pipeline runs via mesh-as-compute + passthrough VS fallback.
+    pub(crate) fallback: Option<MeshFallback>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
@@ -884,25 +909,35 @@ impl HostPipeline {
             (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
             _ => None,
         };
-        // Each stage, and whether it runs its program's quad mask variant.
+        let host = host()?;
+        let mesh_fb = match mesh {
+            Some(ms) if !host.mesh_shaders() => {
+                let Some(f) = ms.mesh_fallback() else {
+                    return refuse("mesh shader does not translate as compute fallback", shaders);
+                };
+                Some(f)
+            }
+            _ => None,
+        };
+        // Each stage, visibility, quad-mask flag, and mesh-fallback flag.
         let stages = if let Some(cs) = compute {
-            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false)]
+            vec![(cs, D3D12_SHADER_VISIBILITY_ALL, false, false)]
         } else {
             let first = match (mesh, find("vertex")) {
-                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false),
-                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false),
+                (Some(ms), _) if mesh_fb.is_some() => (ms, D3D12_SHADER_VISIBILITY_ALL, false, true),
+                (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH, false, false),
+                (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX, false, false),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
             };
             let mut stages = vec![first];
-            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad)));
-            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
+            stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, quad, false)));
+            stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
-            return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
-        }
-        fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
-            if quad {
+        fn translation(s: &Shader, quad: bool, fallback: bool, is_fb: bool) -> Option<&Translated> {
+            if is_fb {
+                s.mesh_fallback().map(|f| &f.compute)
+            } else if quad {
                 s.quad_translated()
             } else if fallback && s.translated().is_some_and(|t| t.replaced) {
                 s.unreplaced_translated()
@@ -911,11 +946,20 @@ impl HostPipeline {
             }
         }
         let can_fallback =
-            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback)?;
+            !fallback && stages.iter().any(|&(s, _, q, is_fb)| !is_fb && !q && s.translated().is_some_and(|t| t.replaced));
+        for &(s, _, quad, is_fb) in &stages {
+            translation(s, quad, fallback, is_fb)?;
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .map(|&(s, _, quad, is_fb)| {
+                if is_fb {
+                    s.mesh_fallback().map(|f| Arc::from(f.compute.host.dxil.as_slice()))
+                } else {
+                    s.dxil_bytes(quad, fallback)
+                }
+            })
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
             return None;
@@ -923,13 +967,15 @@ impl HostPipeline {
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
-        let host = host()?;
-        let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
+        let any_stage_stores = stages
+            .iter()
+            .any(|&(s, _, quad, is_fb)| translation(s, quad, fallback, is_fb).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
         // parameter (`SHADER_VISIBILITY_ALL`, bounded by the `DENY_*` flags) to
         // shrink the root signature and skip duplicate root-view binds.
+        // Disabled for mesh-as-compute fallback where stage 0 shifts register spaces.
         let is_shared_sys_srv = |slot: u8| {
             slot == larp_shader::emit::SLOT_SHIFTS
                 || slot == larp_shader::emit::SLOT_STRIDES
@@ -937,10 +983,11 @@ impl HostPipeline {
         };
         let both_use_sys_srv = |slot: u8| -> bool {
             compute.is_none()
+                && mesh_fb.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().all(|&(s, _, q, is_fb)| {
+                    translation(s, q, fallback, is_fb).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -954,10 +1001,12 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback)?;
+        let mut mesh_out: Option<([u32; 3], [u32; 3])> = None;
+        for &(shader, visibility, quad, is_fb) in &stages {
+            let translated = translation(shader, quad, fallback, is_fb)?;
             let t = &translated.host;
-            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+            let shift = if is_fb { MESH_COMPUTE_SPACES } else { 0 };
+            let stage_fallback = fallback && !is_fb && !quad && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -969,6 +1018,7 @@ impl HostPipeline {
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,
+                mesh_fallback: is_fb,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -979,7 +1029,7 @@ impl HostPipeline {
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         Constants: D3D12_ROOT_CONSTANTS {
                             ShaderRegister: 0,
-                            RegisterSpace: USER_DATA_SPACE,
+                            RegisterSpace: USER_DATA_SPACE + shift,
                             Num32BitValues: dwords,
                         },
                     },
@@ -1043,7 +1093,7 @@ impl HostPipeline {
                             },
                             NumDescriptors: 1,
                             BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
+                            RegisterSpace: ROOT_CBV_SPACE + shift,
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
@@ -1102,7 +1152,7 @@ impl HostPipeline {
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
+                                RegisterSpace: ROOT_CBV_SPACE + shift,
                                 Flags: desc_flags,
                             },
                         },
@@ -1124,18 +1174,51 @@ impl HostPipeline {
                     MinLOD: s.min_lod,
                     MaxLOD: s.max_lod,
                     ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
+                    RegisterSpace: SAMPLER_SPACE + shift,
                     ShaderVisibility: visibility,
                 });
             }
             bound.push(stage);
         }
-        let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
+        if mesh_fb.is_some() {
+            let mut outputs = [0u32; 3];
+            let mut inputs = [0u32; 3];
+            for r in 0..3u32 {
+                outputs[r as usize] = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: r,
+                            RegisterSpace: MESH_OUT_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
+            for r in 0..3u32 {
+                inputs[r as usize] = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: r,
+                            RegisterSpace: MESH_OUT_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                });
+            }
+            mesh_out = Some((outputs, inputs));
+        }
+        let has_pixel = stages.iter().any(|&(_, vis, _, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
         let zero_gs_rect = compute.is_none()
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
-            && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback) else {
+            && stages.first().is_some_and(|&(vs_shader, _, vs_quad, is_fb)| {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, is_fb) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -1143,7 +1226,13 @@ impl HostPipeline {
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
-        let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
+        let flags = root_flags(
+            compute.is_some(),
+            mesh.is_some() && mesh_fb.is_none(),
+            has_pixel,
+            has_inputs,
+            host.mesh_shaders(),
+        );
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -1231,6 +1320,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
+                fallback: None,
                 pso,
                 root,
                 pso_unk,
@@ -1275,6 +1365,127 @@ impl HostPipeline {
         } else {
             Cow::Borrowed(g.describe())
         };
+        if let (Some(fb), Some((outputs, inputs))) = (mesh_fb, mesh_out) {
+            let cs_bc = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: fb.compute.host.dxil.as_ptr().cast(),
+                BytecodeLength: fb.compute.host.dxil.len(),
+            };
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                CS: cs_bc,
+                ..Default::default()
+            };
+            let cs_name = super::blobs::name("mesh fallback compute", &root_blob, &[&fb.compute.host.dxil], "");
+            let compute_pso = match super::blobs::pipeline(
+                &cs_name,
+                "compute",
+                |attempt| unsafe {
+                    let desc = with_cached(&cs_desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(PipelineDesc::Compute(&host.device, &desc))
+                },
+            ) {
+                Ok(pso) => pso,
+                Err(_) if super::blobs::passed_over() => return None,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh fallback compute pipeline: refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            crate::host::name(&compute_pso, || format!("{shaders:?} [mesh-cs]"));
+            let ps_bc = code(1);
+            let ps_bytes = code_bytes(&ps_bc);
+            let synth_bary = if !ps_bytes.is_empty() && !larp_shader::emit::host_barycentrics_supported() {
+                larp_shader::emit::ps_synth_bary_indices(ps_bytes).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let custom_vs = (!synth_bary.is_empty()).then(|| fb.fallback.vertex_dxil_with_bary(&synth_bary));
+            let vs_bytes: &[u8] = custom_vs.as_deref().unwrap_or(&fb.fallback.vertex.dxil);
+            let expanded = fb.fallback.expanded || !synth_bary.is_empty();
+            let vs_bc = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs_bytes.as_ptr().cast(),
+                BytecodeLength: vs_bytes.len(),
+            };
+            let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+                VS: vs_bc,
+                PS: ps_bc,
+                BlendState: host_blend(&g.blend, &g.targets),
+                SampleMask: sample_mask,
+                RasterizerState: g.rasterizer,
+                DepthStencilState: g.depth,
+                IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: g.targets.NumRenderTargets,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            let gfx_name = super::blobs::name(
+                "mesh fallback draw",
+                &root_blob,
+                &[vs_bytes, ps_bytes],
+                &state,
+            );
+            let gfx_made = if depth_bounds {
+                graphics_depth_bounds_pipeline(&host.device, &root, &gfx_desc, g.depth1(), &gfx_name)
+            } else {
+                super::blobs::pipeline(
+                    &gfx_name,
+                    "graphics",
+                    |attempt| unsafe {
+                        let desc = with_cached(&gfx_desc, attempt.cached, |d, c| d.CachedPSO = c);
+                        attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                    },
+                )
+            };
+            let pso = match gfx_made {
+                Ok(pso) => pso,
+                Err(_) if super::blobs::passed_over() => return None,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh fallback draw pipeline: refused");
+                    host.log_messages();
+                    return None;
+                }
+            };
+            crate::host::name(&pso, || format!("{shaders:?} [mesh-draw]"));
+            let signatures = crate::mesh_indirect::signatures(&host.device, &root, outputs, inputs[0], expanded).ok();
+            let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+            let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            return Some(HostPipeline {
+                bind_trace: BindTrace::new(gfx_name),
+                compute: false,
+                mesh: true,
+                fallback: Some(MeshFallback {
+                    compute: compute_pso,
+                    layout: fb.fallback.layout,
+                    outputs,
+                    inputs,
+                    expanded,
+                    signatures,
+                }),
+                pso,
+                root,
+                pso_unk,
+                root_unk,
+                stages: bound,
+                name: format!("{shaders:?}").into(),
+                slots: 0,
+                inputs: Arc::from([]),
+                input_ranges: [(0, 0); 32],
+                rects: RectMode::None,
+                state: String::new(),
+                samples: g.samples.Count.max(1),
+                sample_mask: g.sample_mask,
+                quad_stage: quad_stage.is_some(),
+                card_name: std::sync::OnceLock::new(),
+                group_base: None,
+            });
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name(
@@ -1313,6 +1524,7 @@ impl HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
+                fallback: None,
                 pso,
                 root,
                 pso_unk,
@@ -1338,6 +1550,7 @@ impl HostPipeline {
         // expands each rectangle directly into two CCW triangles (`3 -> 6`
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
+        let mut bary_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
             let vs = dxils[0].as_deref()?;
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
@@ -1346,13 +1559,24 @@ impl HostPipeline {
             }
         } else if zero_gs_rect {
             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
+        } else if !larp_shader::emit::host_barycentrics_supported()
+            && (matches!(g.topology, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) || g.topology.0 == QUADS)
+            && let Some(ps_dxil) = dxils.get(1).and_then(|o| o.as_deref())
+        {
+            let vs = dxils[0].as_deref()?;
+            match larp_shader::emit::bary_list_gs(vs, ps_dxil) {
+                Ok(Some(gs)) => bary_gs = Some(gs),
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made"),
+            }
         }
+        let active_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: active_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1423,7 +1647,7 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
-        let mut blob = name(rect_gs.as_ref());
+        let mut blob = name(active_gs);
         let mut made = make(&desc, &blob);
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
@@ -1474,6 +1698,7 @@ impl HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
+            fallback: None,
             pso,
             root,
             pso_unk,
