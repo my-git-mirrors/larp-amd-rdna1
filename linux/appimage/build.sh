@@ -10,6 +10,12 @@ exe="$repo/target/x86_64-pc-windows-msvc/release/larp.exe"
 shaders="$repo/target/shader-replace"
 test -f "$exe" || { echo "Missing $exe — run ./linux/build.sh first" >&2; exit 1; }
 test -d "$shaders" || { echo "Missing $shaders — run ./linux/build.sh first" >&2; exit 1; }
+# Optional: a linux/presets/*.env copied to a new user's linux.env on the first start.
+preset="${LARP_APPIMAGE_PRESET:-}"
+if [[ -n "$preset" ]]; then
+  [[ "$preset" == */* ]] || preset="$repo/linux/presets/$preset.env"
+  test -f "$preset" || { echo "Missing preset $preset" >&2; exit 1; }
+fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -96,6 +102,11 @@ UMU
 chmod +x "$app/usr/bin/umu-run"
 cp "$repo/linux/run.sh" "$repo/linux/setup.sh" "$repo/linux/common.sh" "$app/usr/linux/"
 chmod +x "$app/usr/linux/run.sh" "$app/usr/linux/setup.sh"
+cp -a "$repo/linux/presets" "$app/usr/linux/"
+if [[ -n "$preset" ]]; then
+  mkdir -p "$app/usr/share/larp"
+  cp "$preset" "$app/usr/share/larp/preset.env"
+fi
 cp "$exe" "$app/usr/target/x86_64-pc-windows-msvc/release/larp.exe"
 cp -a "$shaders/." "$app/usr/target/shader-replace/"
 
@@ -106,6 +117,12 @@ root="$(cd "$(dirname "$0")" && pwd)"
 export LARP_LAUNCH_ROOT="$root/usr"
 export LARP_VERSION="@VERSION@"
 export PATH="$root/usr/bin:$PATH"
+# A build with a preset: a new user's settings start from it.
+cfg="${LARP_LINUX_CONFIG:-${LARP_ENV_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}}"
+if [[ -f "$root/usr/share/larp/preset.env" && ! -e "$cfg" ]]; then
+  mkdir -p "$(dirname "$cfg")"
+  cp "$root/usr/share/larp/preset.env" "$cfg"
+fi
 case "${1:-}" in
   --play|--run)
     shift

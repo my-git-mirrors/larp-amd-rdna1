@@ -42,7 +42,7 @@ with tempfile.TemporaryDirectory() as tmp:
     def exercise(app):
         win = next(w for w in QApplication.topLevelWidgets() if w.__class__.__name__ == "MainWindow")
         app.processEvents()
-        assert win.stack.count() == 4
+        assert win.stack.count() == 5
         win._switch_page(1)
         app.processEvents()
         for dropdown in (win.mon_cb, win.res_cb, win.rt_sliders["rt_dynamic_shadows"]):

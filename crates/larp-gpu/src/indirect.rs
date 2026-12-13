@@ -82,8 +82,23 @@ groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+// 1-atomic budget charge (ported from lobomfz/VIctory-xmem@e5a3eba):
+// replaces the InterlockedOr + InterlockedCompareExchange spin loop with a
+// single InterlockedAdd, clamping budget[0] back to BUDGET only on overflow.
+uint charge_budget(uint total_cost) {
+    uint before = 0u;
+    if (total_cost > 0u) {
+        uint add = min(BUDGET, total_cost);
+        InterlockedAdd(budget[0], add, before);
+        if (before >= BUDGET || add > BUDGET - before) {
+            uint prev;
+            InterlockedMin(budget[0], BUDGET, prev);
+        }
+    }
+    return before;
+}
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -107,6 +122,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
+    // The group's own records (workgroup-uniform via SV_GroupID so FXC
+    // D3DCompile proves n is uniform before GroupMemoryBarrierWithGroupSync):
+    // none for a group past a count buffer's count, which touches the budget
+    // not at all.
+    uint first = gid.x * 64u;
+    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
+    if (n == 0u) {
+        return;
+    }
     // Threads past the records take part in the group's charge (cost 0)
     // and store nothing.
     bool active = id.x < eff_count;
@@ -119,15 +143,27 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
-    if (gi == 0) {
+    uint4 r03 = uint4(0, 0, 0, 0);
+    uint r4 = 0u;
+    if (n > 1u && gi == 0) {
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
-        // Draws: vertex or index count, then instances.
-        uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+        // Draws: vertex or index count, then instances, plus remaining words
+        // loaded straight-line into registers for coalesced Load4/Store4.
+        r03 = uint4(
+            src_args[src_at],
+            src_args[src_at + 1u],
+            src_args[src_at + 2u],
+            src_args[src_at + 3u]
+        );
+        if (stride_words >= 5u) {
+            r4 = src_args[src_at + 4u];
+        }
+        uint2 want = r03.xy;
         orig = uint3(want.x, want.y, 0u);
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
@@ -171,6 +207,67 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
+    if (n == 1u) {
+        // Zero-barrier single-record path (uniform return for FXC X3663):
+        // only lane 0 charges/writes; all lanes exit uniformly with zero LDS
+        // traffic and zero GroupMemoryBarrierWithGroupSync() calls.
+        if (gi == 0u) {
+            uint before = charge_budget(cost);
+            bool over = cost > 0u && (before >= BUDGET || cost > BUDGET - before);
+            bool changed;
+            if (rkind <= 1) {
+                uint2 out2 = over ? uint2(0, 0) : draw_counts;
+                changed = out2.x != orig.x || out2.y != orig.y;
+                draw_counts = out2;
+            } else {
+                uint3 out3 = over ? uint3(0, 0, 0) : groups;
+                changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
+                groups = out3;
+            }
+            uint was;
+            if (rkind > 2 && asked != 0) {
+                InterlockedMax(budget[1], asked, was);
+                InterlockedAdd(budget[2], min(asked, 1u << 24), was);
+            }
+            InterlockedAdd(budget[6], n, was);
+            if (changed) {
+                uint ch = 1u;
+                InterlockedAdd(budget[5], ch, was);
+            }
+            if (rkind <= 1) {
+                dst_args[dst_at] = draw_counts.x;
+                dst_args[dst_at + 1u] = draw_counts.y;
+                dst_args[dst_at + 2u] = r03.z;
+                dst_args[dst_at + 3u] = r03.w;
+                if (stride_words == 5u) {
+                    dst_args[dst_at + 4u] = r4;
+                } else if (stride_words > 5u) {
+                    dst_args[dst_at + 4u] = r4;
+                    for (uint off = 5u; off < stride_words; off += 1u) {
+                        dst_args[dst_at + off] = src_args[src_at + off];
+                    }
+                }
+            } else if (split) {
+                for (uint part = 0; part < SPLIT; part++) {
+                    uint pbefore = part * 65535u;
+                    uint x = groups.x > pbefore ? min(groups.x - pbefore, 65535u) : 0u;
+                    dst_args[dst_at + part * 3u] = x;
+                    dst_args[dst_at + part * 3u + 1u] = groups.y;
+                    dst_args[dst_at + part * 3u + 2u] = groups.z;
+                }
+            } else {
+                dst_args[dst_at] = groups.x;
+                dst_args[dst_at + 1u] = groups.y;
+                dst_args[dst_at + 2u] = groups.z;
+                if (stride_words > 3u) {
+                    for (uint off = 3u; off < stride_words; off += 1u) {
+                        dst_args[dst_at + off] = src_args[src_at + off];
+                    }
+                }
+            }
+        }
+        return;
+    }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2 && asked != 0) {
@@ -181,17 +278,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
-    // The group's own records: none for a group past a count buffer's
-    // count (an execution may ask for thousands and count a few), which
-    // touches the budget not at all, as its threads did not before.
-    uint first = id.x - gi;
-    uint n = eff_count > first ? min(64u, eff_count - first) : 0u;
-    if (gi == 0 && n > 0) {
+    if (gi == 0) {
         // Pre-sum the group's cost once, breaking immediately with sticky
         // `BUDGET + 1u` on overflow so `BUDGET - total_cost` can never
         // underflow or wrap 32-bit unsigned arithmetic. When the whole group
-        // fits, the CAS retries in O(1) and skips the per-record `fits[]`
-        // pass; otherwise we fall back to the exact lane-order saturating walk.
+        // fits, 1-atomic `charge_budget` completes in O(1) and skips the
+        // per-record `fits[]` pass; otherwise we fall back to the exact
+        // lane-order saturating walk.
         uint total_cost = 0;
         for (uint j = 0; j < n; j++) {
             uint c = costs[j];
@@ -204,31 +297,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (total_cost == 0) {
             group_all_fit = 1u;
         } else {
-            uint before;
-            InterlockedOr(budget[0], 0, before);
-            bool all_fit = false;
-            while (before < BUDGET) {
-                uint next;
-                if (total_cost <= BUDGET - before) {
-                    next = before + total_cost;
-                    all_fit = true;
-                } else {
-                    all_fit = false;
-                    next = before;
-                    for (uint j = 0; j < n; j++) {
-                        uint c = costs[j];
-                        if (c > 0 && next < BUDGET) {
-                            next = (BUDGET - next <= c) ? BUDGET : (next + c);
-                        }
-                    }
-                }
-                if (next == before) break;
-                uint prev;
-                InterlockedCompareExchange(budget[0], before, next, prev);
-                if (prev == before) break;
-                before = prev;
-            }
-            if (all_fit && before < BUDGET) {
+            uint before = charge_budget(total_cost);
+            if (before < BUDGET && total_cost <= BUDGET - before) {
                 group_all_fit = 1u;
             } else {
                 uint at = before;
@@ -264,7 +334,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
+    if (gi == 0) {
         uint was;
         if (rkind > 2 && all_asked != 0) {
             InterlockedMax(budget[1], largest_asked, was);
@@ -284,8 +354,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         dst_args[dst_at] = draw_counts.x;
         dst_args[dst_at + 1u] = draw_counts.y;
-        for (uint off = 2u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+        dst_args[dst_at + 2u] = r03.z;
+        dst_args[dst_at + 3u] = r03.w;
+        if (stride_words == 5u) {
+            dst_args[dst_at + 4u] = r4;
+        } else if (stride_words > 5u) {
+            dst_args[dst_at + 4u] = r4;
+            for (uint off = 5u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
         }
     } else {
         if (over) {
@@ -293,8 +370,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         if (split) {
             for (uint part = 0; part < SPLIT; part++) {
-                uint before = part * 65535u;
-                uint x = groups.x > before ? min(groups.x - before, 65535u) : 0u;
+                uint pbefore = part * 65535u;
+                uint x = groups.x > pbefore ? min(groups.x - pbefore, 65535u) : 0u;
                 dst_args[dst_at + part * 3u] = x;
                 dst_args[dst_at + part * 3u + 1u] = groups.y;
                 dst_args[dst_at + part * 3u + 2u] = groups.z;
@@ -304,8 +381,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         dst_args[dst_at] = groups.x;
         dst_args[dst_at + 1u] = groups.y;
         dst_args[dst_at + 2u] = groups.z;
-        for (uint off = 3u; off < stride_words; off += 1u) {
-            dst_args[dst_at + off] = src_args[src_at + off];
+        if (stride_words > 3u) {
+            for (uint off = 3u; off < stride_words; off += 1u) {
+                dst_args[dst_at + off] = src_args[src_at + off];
+            }
         }
     }
 }
@@ -1086,5 +1165,31 @@ mod clamp_shader_tests {
             assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
             assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
         }
+    }
+    #[test]
+    fn n6_clamp_shader_uses_one_atomic_budget_and_zero_barrier_single_record_fast_path() {
+        // 1-atomic InterlockedAdd + overflow-only InterlockedMin (no CAS spin loop).
+        assert!(SOURCE.contains("InterlockedAdd(budget[0], add, before);"));
+        assert!(SOURCE.contains("InterlockedMin(budget[0], BUDGET, prev);"));
+        assert!(!SOURCE.contains("InterlockedCompareExchange"));
+        assert!(!SOURCE.contains("InterlockedOr(budget[0]"));
+
+        // Zero-barrier fast paths for n == 0 and n == 1 (before the first GroupMemoryBarrierWithGroupSync),
+        // using SV_GroupID so FXC D3DCompile proves n is workgroup-uniform (no X3663).
+        let first_barrier = SOURCE
+            .find("GroupMemoryBarrierWithGroupSync()")
+            .expect("n > 1 path must synchronize groupshared costs");
+        let before_first_barrier = &SOURCE[..first_barrier];
+        assert!(before_first_barrier.contains("SV_GroupID"));
+        assert!(before_first_barrier.contains("gid.x * 64u"));
+        assert!(!before_first_barrier.contains("if (n == 1u && gi != 0u)"));
+        assert!(before_first_barrier.contains("if (n == 0u)"));
+        assert!(before_first_barrier.contains("if (n == 1u)"));
+        assert!(before_first_barrier.contains("if (gi == 0u)"));
+        assert!(before_first_barrier.contains("charge_budget(cost)"));
+
+        // Register-packed straight-line 4/5-word draw loads and stores (no dynamic loop for 16B/20B draws).
+        assert!(SOURCE.contains("r03 = uint4("));
+        assert!(SOURCE.contains("dst_args[dst_at + 3u] = r03.w;"));
     }
 }

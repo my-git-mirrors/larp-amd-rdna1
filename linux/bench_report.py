@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+RE_TS = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)")
 RE_PRESENTS = re.compile(
     r"times between presents over (\d+) frames: "
     r"shortest ([0-9.]+) ms, median ([0-9.]+), 95th percentile ([0-9.]+), "
@@ -55,6 +56,14 @@ RE_PIPELINES = re.compile(
 RE_SUBRENDER = re.compile(r"recording threads: (\d+).*?(async compute off)?$")
 RE_LAUNCH = re.compile(r"^launch\s+(.*)$")
 RE_ZONE_ENTRY = re.compile(r"^([^;]+?)\s+([0-9.]+)\s+\(([0-9.]+),\s*([0-9.]+)\)$")
+RE_JITTER = re.compile(
+    r"jitter breakdown: present_call med ([0-9.]+) ms, p95 ([0-9.]+), max ([0-9.]+)"
+)
+RE_PREP_SPIKE = re.compile(
+    r"prep spike: ([0-9.]+) ms \(run_def=([0-9.]+), prelude=([0-9.]+), flush=[0-9.]+, snap=[0-9.]+, "
+    r"tex=[0-9.]+ \[mips=([0-9.]+), drain=([0-9.]+), due=([0-9.]+), open=([0-9.]+)\], "
+    r"small=([0-9.]+)(?: \[gather=([0-9.]+), sparse=([0-9.]+), copy_q=([0-9.]+), own=([0-9.]+)\])?"
+)
 
 
 @dataclass
@@ -84,6 +93,11 @@ class Window:
     copy_pieces_mb: float | None = None
     copy_lists: float | None = None
     copy_waits_missed: float | None = None
+    pcall_med_ms: float | None = None
+    pcall_p95_ms: float | None = None
+    pcall_max_ms: float | None = None
+    prep_spikes: list[dict[str, float]] = field(default_factory=list)
+    ts_epoch: float | None = None
 
 
 @dataclass
@@ -130,11 +144,25 @@ class Summary:
     pso_skipped: int
     subrender_workers: str
     launch_flags: dict[str, str]
+    pcall_med_ms: float | None = None
+    pcall_p95_ms: float | None = None
+    pcall_max_ms: float | None = None
+    prep_spike_count: int = 0
+    prep_spike_max_ms: float = 0.0
+    prep_spike_top: list[tuple[str, int, float]] = field(default_factory=list)
+    cpu_avg: float | None = None
+    cpu_p95: float | None = None
+    cpu_max: float | None = None
+    gpu_avg: float | None = None
+    gpu_p95: float | None = None
+    gpu_max: float | None = None
+    top_threads: list[tuple[str, float, int]] = field(default_factory=list)
 
 
 def parse_log(path: Path, min_draws: int) -> Summary:
     windows: list[Window] = []
     cur: Window | None = None
+    pending_spikes: list[dict[str, float]] = []
     last_copy: tuple[float, float, float, float, float] | None = None
     pso_compiled = 0
     pso_skipped = 0
@@ -166,7 +194,31 @@ def parse_log(path: Path, min_draws: int) -> Summary:
                     float(m.group(12)), # waits not reached
                 )
                 continue
+            if m := RE_PREP_SPIKE.search(line):
+                sp = {
+                    "total": float(m.group(1)),
+                    "run_def": float(m.group(2)),
+                    "prelude": float(m.group(3)),
+                    "mips": float(m.group(4)),
+                    "drain": float(m.group(5)),
+                    "due": float(m.group(6)),
+                    "open": float(m.group(7)),
+                    "small": float(m.group(8)),
+                }
+                if m.group(9) is not None:
+                    sp["gather"] = float(m.group(9))
+                    sp["sparse"] = float(m.group(10))
+                    sp["copy_q"] = float(m.group(11))
+                    sp["own"] = float(m.group(12))
+                pending_spikes.append(sp)
+                continue
             if m := RE_PRESENTS.search(line):
+                ts_epoch: float | None = None
+                if tm := RE_TS.search(line):
+                    try:
+                        ts_epoch = datetime.fromisoformat(tm.group(1).replace("Z", "+00:00")).timestamp()
+                    except ValueError:
+                        ts_epoch = None
                 cur = Window(
                     frames=int(m.group(1)),
                     median_ms=float(m.group(3)),
@@ -176,7 +228,10 @@ def parse_log(path: Path, min_draws: int) -> Summary:
                     delta_med_ms=float(m.group(7)),
                     delta_p95_ms=float(m.group(8)),
                     delta_max_ms=float(m.group(9)),
+                    prep_spikes=pending_spikes,
+                    ts_epoch=ts_epoch,
                 )
+                pending_spikes = []
                 if last_copy is not None:
                     (
                         cur.copy_bufobj_mb,
@@ -188,6 +243,11 @@ def parse_log(path: Path, min_draws: int) -> Summary:
                 windows.append(cur)
                 continue
             if cur is None:
+                continue
+            if m := RE_JITTER.search(line):
+                cur.pcall_med_ms = float(m.group(1))
+                cur.pcall_p95_ms = float(m.group(2))
+                cur.pcall_max_ms = float(m.group(3))
                 continue
             if m := RE_FPS.search(line):
                 cur.fps = float(m.group(1))
@@ -255,6 +315,78 @@ def parse_log(path: Path, min_draws: int) -> Summary:
     low_1_fps = (1000.0 / p99_ms) if p99_ms > 0 else 0.0
     low_01_fps = (1000.0 / p999_ms) if p999_ms > 0 else 0.0
 
+    pcalls = [w for w in ingame if w.pcall_med_ms is not None]
+    all_spikes = [sp for w in ingame for sp in w.prep_spikes]
+    culprit_counts: dict[str, list[float]] = {}
+    for sp in all_spikes:
+        keys = ["mips", "drain", "due", "open", "run_def", "prelude"]
+        if "copy_q" in sp:
+            keys += ["gather", "sparse", "copy_q", "own"]
+        else:
+            keys.append("small")
+        top_k = max(keys, key=lambda k: sp.get(k, 0.0))
+        culprit_counts.setdefault(top_k, []).append(sp.get(top_k, 0.0))
+    prep_spike_top = sorted(
+        [(k, len(v), max(v)) for k, v in culprit_counts.items()],
+        key=lambda x: (-x[1], -x[2]),
+    )[:4]
+
+    cpu_vals: list[float] = []
+    gpu_vals: list[float] = []
+    sysmon_path = path.with_suffix(".sysmon.tsv")
+    ts_list = [w.ts_epoch for w in ingame if w.ts_epoch is not None]
+    if sysmon_path.exists() and ts_list:
+        t0, t1 = min(ts_list) - 5.0, max(ts_list)
+        try:
+            for ln in sysmon_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+                parts = ln.split("\t")
+                if len(parts) < 3:
+                    continue
+                ep = float(parts[0])
+                if t0 <= ep <= t1:
+                    cpu_vals.append(float(parts[1]))
+                    if parts[2] != "-":
+                        gpu_vals.append(float(parts[2]))
+        except Exception:
+            pass
+
+    def pct(vals: list[float], p: float) -> float | None:
+        if not vals:
+            return None
+        sv = sorted(vals)
+        return sv[min(len(sv) - 1, int(p * (len(sv) - 1)))]
+
+    top_threads: list[tuple[str, float, int]] = []
+    threads_path = path.with_suffix(".threads.tsv")
+    if threads_path.exists() and ts_list:
+        t0, t1 = min(ts_list) - 5.0, max(ts_list)
+        by_ep: dict[int, dict[str, tuple[float, int]]] = {}
+        try:
+            for ln in threads_path.read_text(encoding="utf-8", errors="replace").splitlines()[1:]:
+                parts = ln.split("\t")
+                if len(parts) < 3:
+                    continue
+                ep = int(float(parts[0]))
+                if t0 <= ep <= t1:
+                    pcpu = float(parts[1])
+                    # Group numbered worker pools (e.g. larp-list-0 -> larp-list-*)
+                    comm = re.sub(r"-\d+$", "-*", parts[2].strip())
+                    cur_s, cur_n = by_ep.setdefault(ep, {}).get(comm, (0.0, 0))
+                    by_ep[ep][comm] = (cur_s + pcpu, cur_n + 1)
+        except Exception:
+            pass
+        if by_ep:
+            n_eps = len(by_ep)
+            totals: dict[str, tuple[float, int]] = {}
+            for ep_map in by_ep.values():
+                for comm, (s_cpu, cnt) in ep_map.items():
+                    ps, pn = totals.get(comm, (0.0, 0))
+                    totals[comm] = (ps + s_cpu, max(pn, cnt))
+            top_threads = sorted(
+                [(c, s_cpu / n_eps, cnt) for c, (s_cpu, cnt) in totals.items()],
+                key=lambda x: -x[1],
+            )[:6]
+
     return Summary(
         windows=len(ingame),
         total_frames=total_frames,
@@ -301,6 +433,19 @@ def parse_log(path: Path, min_draws: int) -> Summary:
         pso_skipped=pso_skipped,
         subrender_workers=subrender,
         launch_flags=launch_flags,
+        pcall_med_ms=statistics.median(w.pcall_med_ms for w in pcalls if w.pcall_med_ms is not None) if pcalls else None,
+        pcall_p95_ms=statistics.median(w.pcall_p95_ms for w in pcalls if w.pcall_p95_ms is not None) if pcalls else None,
+        pcall_max_ms=max((w.pcall_max_ms for w in pcalls if w.pcall_max_ms is not None), default=None),
+        prep_spike_count=len(all_spikes),
+        prep_spike_max_ms=max((sp["total"] for sp in all_spikes), default=0.0),
+        prep_spike_top=prep_spike_top,
+        cpu_avg=(sum(cpu_vals) / len(cpu_vals)) if cpu_vals else None,
+        cpu_p95=pct(cpu_vals, 0.95),
+        cpu_max=max(cpu_vals) if cpu_vals else None,
+        gpu_avg=(sum(gpu_vals) / len(gpu_vals)) if gpu_vals else None,
+        gpu_p95=pct(gpu_vals, 0.95),
+        gpu_max=max(gpu_vals) if gpu_vals else None,
+        top_threads=top_threads,
     )
 
 
@@ -451,6 +596,32 @@ def main() -> int:
         f"windows >60ms={s.spikes_gt_60ms}/{s.windows}, >100ms={s.spikes_gt_100ms}/{s.windows}"
     )
     print(f"Workload  : {s.draws:.0f} draws/f | prep {s.prep_ms:.2f} ms | GPU busy {s.gpu_busy:.0f}%")
+    if s.cpu_avg is not None:
+        gpu_str = (
+            f"GPU avg {s.gpu_avg:.0f}% (p95 {s.gpu_p95:.0f}%, max {s.gpu_max:.0f}%)"
+            if s.gpu_avg is not None
+            else "GPU n/a"
+        )
+        print(
+            f"Hardware  : CPU avg {s.cpu_avg:.0f}% (p95 {s.cpu_p95:.0f}%, max {s.cpu_max:.0f}%) | {gpu_str}"
+        )
+    if s.top_threads:
+        th_str = ", ".join(
+            f"{c}({cnt}t:{cpu:.0f}%)" if cnt > 1 else f"{c}({cpu:.0f}%)"
+            for c, cpu, cnt in s.top_threads
+        )
+        print(f"Top CPU   : {th_str}")
+    if s.pcall_med_ms is not None:
+        top_str = (
+            ", ".join(f"{k}({n}x, max {mx:.1f}ms)" for k, n, mx in s.prep_spike_top)
+            if s.prep_spike_top
+            else "none"
+        )
+        print(
+            f"Jitter    : present_call med {s.pcall_med_ms:.1f} ms | p95 {s.pcall_p95_ms:.1f} ms | "
+            f"max {s.pcall_max_ms:.1f} ms | prep spikes >=10ms: {s.prep_spike_count} "
+            f"(max {s.prep_spike_max_ms:.1f} ms: {top_str})"
+        )
     print(
         f"VRAM/Leak : avg {s.vram_avg_mb:.0f} MB | peak {s.vram_peak_mb} MB / {s.vram_budget_mb} MB | "
         f"drift {s.vram_start_mb}->{s.vram_end_mb} MB ({s.vram_end_mb - s.vram_start_mb:+d} MB, "

@@ -13,6 +13,7 @@ mod hooks;
 mod host_name;
 mod hud_virtual;
 mod inspect;
+mod jobpool;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -222,6 +223,8 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     agility::choose();
+    // Before anything lays out the title's memory (d4r's bridge, under Wine).
+    larp_hle::dlss::preload_d4r_bridge();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

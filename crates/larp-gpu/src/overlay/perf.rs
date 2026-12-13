@@ -459,6 +459,85 @@ mod sampler {
         }
     }
 
+    /// Cached DLL version lookup (reads disk at most once per DLL once loaded).
+    fn cached_dll_version(cache: &'static std::sync::OnceLock<String>, dll: &str) -> Option<&'static str> {
+        if let Some(v) = cache.get() {
+            return Some(v.as_str());
+        }
+        let v = crate::dlssfg::dll_version_short(dll)?;
+        let _ = cache.set(v);
+        cache.get().map(String::as_str)
+    }
+
+    /// Active upscaler name and version for the overlay (FSR / DLSS / D4R / XeSS / DittoSR / TAA).
+    fn upscaler_info() -> (String, Tone) {
+        static DLSS_VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        match crate::dlss::upscaler() {
+            crate::dlss::FSR => {
+                let s = match crate::fsr::version(crate::ffx::Library::Amd) {
+                    Some(v) => format!("FSR {v}"),
+                    None => "FSR".to_owned(),
+                };
+                (s, Tone::Value)
+            }
+            crate::dlss::DLSS => {
+                let ver = cached_dll_version(&DLSS_VER, "nvngx_dlss.dll");
+                let preset = crate::dlss::active_preset_name();
+                let s = match (ver, preset) {
+                    (Some(v), Some(p)) => format!("DLSS {v} ({p})"),
+                    (Some(v), None) => format!("DLSS {v}"),
+                    (None, Some(p)) => format!("DLSS ({p})"),
+                    (None, None) => "DLSS".to_owned(),
+                };
+                (s, Tone::Value)
+            }
+            crate::dlss::D4R => {
+                let ver = cached_dll_version(&DLSS_VER, "nvngx_dlss.dll");
+                let preset = crate::dlss::active_preset_name();
+                let s = match (ver, preset) {
+                    (Some(v), Some(p)) => format!("D4R DLSS {v} ({p})"),
+                    (Some(v), None) => format!("D4R DLSS {v}"),
+                    (None, Some(p)) => format!("D4R DLSS ({p})"),
+                    (None, None) => "D4R DLSS".to_owned(),
+                };
+                (s, Tone::Value)
+            }
+            crate::dlss::DITTO => {
+                let s = match crate::fsr::version(crate::ffx::Library::Ditto) {
+                    Some(v) => format!("DittoSR {v}"),
+                    None => "DittoSR".to_owned(),
+                };
+                (s, Tone::Value)
+            }
+            _ => ("TAA (Off)".to_owned(), Tone::Dim),
+        }
+    }
+
+    /// Active frame generator name, version and multiplier for the overlay.
+    fn frame_gen_info(each: u32, name: &str) -> (String, Tone) {
+        static DLSSG_VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        static XEFG_VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        if each <= 1 {
+            return ("Off".to_owned(), Tone::Dim);
+        }
+        let detail = match name {
+            "FSR" => match crate::dlssfg::fsr_version_short() {
+                Some(v) => format!("FSR {v} {each}x"),
+                None => format!("FSR {each}x"),
+            },
+            "DLSS" => match cached_dll_version(&DLSSG_VER, "nvngx_dlssg.dll") {
+                Some(v) => format!("DLSS {v} {each}x"),
+                None => format!("DLSS {each}x"),
+            },
+            "XeFG" => match cached_dll_version(&XEFG_VER, "libxess_fg.dll") {
+                Some(v) => format!("XeSS FG {v} {each}x"),
+                None => format!("XeSS FG {each}x"),
+            },
+            other => format!("{other} {each}x"),
+        };
+        (detail, Tone::Value)
+    }
+
     impl Sampler {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
@@ -471,7 +550,7 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
+            let (each, fg_name, _, streamline) = super::generation();
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
@@ -533,8 +612,8 @@ mod sampler {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // Current resolution (render -> output when upscaling) and upscaler mode.
-            let (upscaler, scale, render, upscale) = crate::dlss::overlay_info();
+            // Current resolution (render -> output when upscaling) and upscaler / frame gen versions.
+            let (upscaler, _scale, render, upscale) = crate::dlss::overlay_info();
             let out = if upscaler != crate::dlss::OWN && upscale[0] > 0 && upscale[1] > 0 {
                 upscale
             } else {
@@ -551,24 +630,10 @@ mod sampler {
                 };
                 rows.push(line("Res", res, Tone::Value));
             }
-            let mode = match scale {
-                s if s >= 0.98 => "Native",
-                s if s >= 0.72 => "Ultra Qual",
-                s if s >= 0.62 => "Quality",
-                s if s >= 0.54 => "Balanced",
-                s if s >= 0.42 => "Performance",
-                _ => "Ultra Perf",
-            };
-            let upscale_text = match upscaler {
-                crate::dlss::DLSS => format!("DLSS {mode}"),
-                crate::dlss::FSR => match crate::fsr::version(crate::ffx::Library::Amd) {
-                    Some(v) if v.len() <= 6 => format!("FSR {v} {mode}"),
-                    _ => format!("FSR {mode}"),
-                },
-                crate::dlss::DITTO => format!("DittoSR {mode}"),
-                _ => "Off (Title)".to_owned(),
-            };
-            rows.push(line("Upscale", upscale_text, Tone::Value));
+            let (up_text, up_tone) = upscaler_info();
+            rows.push(line("Upscaler", up_text, up_tone));
+            let (fg_text, fg_tone) = frame_gen_info(each, fg_name);
+            rows.push(line("Frame Gen", fg_text, fg_tone));
             // The card's last second, from the frame line.
             let [busy, copied] =
                 [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));

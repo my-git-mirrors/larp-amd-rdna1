@@ -107,6 +107,8 @@ larp_load_config() {
   export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
   export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
   export LARP_LINUX_XESS_DIR="${LARP_LINUX_XESS_DIR:-$LARP_LINUX_DATA/xess}"
+  # D4R (DLSS on AMD Radeon): d4r's release zip extracted here, its install.sh run here.
+  export LARP_LINUX_D4R_DIR="${LARP_LINUX_D4R_DIR:-$LARP_LINUX_DATA/d4r}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
@@ -368,6 +370,22 @@ larp_detect_gpu() {
   else
     printf 'unknown\n'
   fi
+}
+
+# Succeeds when an AMD RX 9000 (RDNA4, FP8 matrix units) card is present:
+# the device ids the launcher's detect_gpu_arch takes as RDNA4.
+larp_has_rdna4() {
+  local dev vendor id
+  for dev in /sys/class/drm/card*/device; do
+    [[ -r "$dev/vendor" && -r "$dev/device" ]] || continue
+    vendor="$(<"$dev/vendor")"
+    id="$(<"$dev/device")"
+    [[ "${vendor,,}" == 0x1002 ]] || continue
+    if (( id >= 0x7550 && id <= 0x759f )); then
+      return 0
+    fi
+  done
+  return 1
 }
 
 larp_wine_system32_dir() {
@@ -779,4 +797,140 @@ larp_inhibit_idle_stop() {
     LARP_IDLE_XSET_SAVED=""
   fi
   return 0
+}
+
+# D4R (d4r, "DLSS 4 on Radeon"): whether the d4r runtime in $1 is complete.
+# $1 is d4r's release zip extracted as it is (d3d12.dll, d3d12core.dll and its
+# d4r/ folder at the top) with its install.sh run there, which adds NVIDIA's
+# nvngx_dlss.dll to d4r/. Says what is missing when the folder is there but
+# incomplete; silent when there is no folder.
+larp_d4r_ready() {
+  local dir="$1" file
+  local -a missing=()
+  [[ -d "$dir" ]] || return 1
+  for file in d3d12.dll d3d12core.dll d4r/nvngx.dll d4r/d4r.ini d4r/nvngx_dlss.dll; do
+    [[ -e "$dir/$file" ]] || missing+=("$file")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    printf 'warning: D4R: %s is incomplete (missing: %s); run d4r'"'"'s install.sh there. D4R is off.\n' \
+      "$dir" "${missing[*]}" >&2
+    return 1
+  fi
+}
+
+# Links D4R's runtime beside larp.exe ($1) from $2 when $3 is 1: its folder
+# d4r/ (the NGX shim larp loads as D4R), d4r's patched vkd3d-proton
+# (d3d12.dll, d3d12core.dll), which Wine loads from the program's folder
+# before Proton's, d4r_boot.dll (the NVIDIA identity NGX needs; larp loads it
+# only right before NGX's init) and the Proton's ($4) dxvk-nvapi as
+# nvapi64.dll, which Proton otherwise removes from the prefix on AMD.
+# Otherwise removes such links again, so Proton's own vkd3d-proton is used.
+# Only links are made or removed, never files.
+larp_stage_d4r() {
+  local bin_dir="$1" d4r_dir="$2" wanted="$3" proton="${4:-}" name link source
+  for name in d4r d3d12.dll d3d12core.dll d4r_boot.dll nvapi64.dll; do
+    link="$bin_dir/$name"
+    source="$d4r_dir/$name"
+    [[ "$name" != nvapi64.dll ]] || source="$proton/files/lib/wine/nvapi/x86_64-windows/nvapi64.dll"
+    if [[ "$wanted" == 1 ]]; then
+      if [[ -e "$link" && ! -L "$link" ]]; then
+        printf 'warning: D4R: %s is not a link; left as it is\n' "$link" >&2
+        continue
+      fi
+      if [[ ! -e "$source" ]]; then
+        printf 'warning: D4R: no %s; D4R may not start\n' "$source" >&2
+        rm -f "$link"
+        continue
+      fi
+      ln -sfn "$source" "$link"
+    elif [[ -L "$link" ]]; then
+      rm -f "$link"
+    fi
+  done
+  if [[ "$wanted" == 1 ]]; then
+    printf 'D4R: d4r runtime from %s (d4r'"'"'s patched vkd3d-proton in place of Proton'"'"'s)\n' "$d4r_dir"
+  fi
+}
+
+# Prints the value of key $3 in section [$2] of the ini file $1 (spaces
+# around it removed, ; comments ignored); nothing where it is not set.
+larp_ini_value() {
+  awk -v section="$2" -v key="$3" '
+    { sub(/\r$/, "") }
+    /^[[:space:]]*;/ { next }
+    /^[[:space:]]*\[/ { in_section = (tolower($0) ~ "^[[:space:]]*\\[" tolower(section) "\\]"); next }
+    in_section {
+      eq = index($0, "=")
+      if (!eq) next
+      name = substr($0, 1, eq - 1); value = substr($0, eq + 1)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", name); gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+      if (tolower(name) == tolower(key)) { print value; exit }
+    }' "$1" 2>/dev/null
+}
+
+# d4r's DLSS frame generation (d4r.ini [FrameGeneration] Backend = dlssg, or
+# D4R_FG_BACKEND): enables its Vulkan layer (VK_NVX_binary_import on RADV,
+# through which NVIDIA's DLSS-G runs its kernels) for the whole process from
+# the start, as d4r_boot.dll does. larp loads d4r_boot.dll only after its
+# D3D12 device is made, too late for the layer to be in it. The values are
+# d4r_boot.dll's; ones already in the environment win.
+larp_d4r_fg_layer() {
+  local dir="$1" ini="$1/d4r/d4r.ini" layer="$1/d4r/fg/dlssg/layer" backend cache exact
+  backend="${D4R_FG_BACKEND:-$(larp_ini_value "$ini" FrameGeneration Backend)}"
+  [[ "${backend,,}" == dlssg && -f "$layer/nvxrt_layer.json" ]] || return 0
+  export VK_ADD_LAYER_PATH="$layer${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+  [[ ":${VK_INSTANCE_LAYERS:-}:" == *:VK_LAYER_NVXRT_nvx:* ]] \
+    || export VK_INSTANCE_LAYERS="${VK_INSTANCE_LAYERS:+$VK_INSTANCE_LAYERS:}VK_LAYER_NVXRT_nvx"
+  cache="$(larp_ini_value "$ini" FrameGeneration KernelCache)"
+  [[ -z "$cache" ]] || export NVXRT_CACHE="${NVXRT_CACHE:-$cache}"
+  export NVXRT_LOG="${NVXRT_LOG:-$layer/../nvxrt.log}"
+  exact="$(larp_ini_value "$ini" FrameGeneration Exact)"
+  case "${exact,,}" in
+    1|true|yes|on) ;;
+    *)
+      export NVXRT_TEX="${NVXRT_TEX:-hw}" NVXRT_ACC="${NVXRT_ACC:-fast}" NVXRT_SHADOW="${NVXRT_SHADOW:-b,c,r}"
+      ;;
+  esac
+}
+
+# Sets key $3 in section [$2] of the ini file $1 to $4: the first line setting
+# it is replaced (comments are left alone), else the line is added at the end of the
+# section. The file must have the section.
+larp_ini_set() {
+  local file="$1" tmp
+  tmp="$(mktemp "$file.XXXXXX")"
+  awk -v section="$2" -v key="$3" -v value="$4" '
+    function header(line) { return line ~ /^[[:space:]]*\[/ }
+    function named(line,   n) {
+      n = line; sub(/^[[:space:]]*;?[[:space:]]*/, "", n)
+      if (index(n, "=") == 0) return 0
+      n = substr(n, 1, index(n, "=") - 1); gsub(/[[:space:]]+$/, "", n)
+      return tolower(n) == tolower(key)
+    }
+    {
+      line = $0; sub(/\r$/, "", line)
+      if (header(line)) {
+        if (in_section && !done) { print key " = " value; done = 1 }
+        in_section = (tolower(line) ~ "^[[:space:]]*\\[" tolower(section) "\\]")
+      } else if (in_section && !done && named(line) && line !~ /^[[:space:]]*;[^=]*[[:space:]][^=]*=/) {
+        print key " = " value; done = 1; next
+      }
+      print
+    }
+    END { if (in_section && !done) print key " = " value }' "$file" > "$tmp" && mv "$tmp" "$file"
+}
+
+# larp.exe in a folder the D4R runtime can be linked into: Wine loads d4r's
+# d3d12.dll only from the program's own folder, and an AppImage's is
+# read-only. Prints $1 where its folder is writable, else the path of a copy
+# of it in $2 (made again only when it differs).
+larp_d4r_exe() {
+  local exe="$1" dir="$2"
+  if [[ -w "$(dirname "$exe")" ]]; then
+    printf '%s\n' "$exe"
+    return 0
+  fi
+  mkdir -p "$dir"
+  cmp -s "$exe" "$dir/larp.exe" || cp -f "$exe" "$dir/larp.exe"
+  printf '%s\n' "$dir/larp.exe"
 }

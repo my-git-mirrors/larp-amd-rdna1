@@ -2,17 +2,23 @@
 
 This document lists the specific changes and differences on the **`rt-off-freaky`** branch of **`larp-amd-rdna1`** compared to its upstream and merged source projects:
 
-- **Merged performance base:** [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) **`2.1.1`** (commit `1d40a7e`), which continues [DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git) **`1.6.1`** (`7312db6`) on top of **`larpcity/larp v1.3.0`** (`c9aa30a`) + **`release/linux-v1.2.3`** + AMD fixes.
+- **Merged performance base:** [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) **`3.0.6`** (commit `31b1f12`), built on **`larpcity/larp v1.3.0`** + Linux/RADV optimizations.
 - **Sibling branches:**
-  - `rt-off-xmem` (based on `DekompileDisDih/larp-xmem 1.6.1`, commit `7312db6`).
-  - `rt-off` (based on `iceboerg00/larp-amd amd-4.6.1`, commit `6b5c936`).
+  - `rt-off` (based on `iceboerg00/larp-amd amd-4.7.3`, commit `3b762b7`).
+  - `rt-off-vodka` (based on `skuza-oss/vodka 0.7.0+` `1891845` + `VGLALALA/vodka-rdna` AMD/RADV fixes).
+  - `rt-off-xmem` *(legacy)* (based on `DekompileDisDih/larp-xmem 1.6.1`, commit `7312db6`).
 - **RDNA 1 compatibility concepts:** Adapted from `VIctory-RDNA1-Hybrid` / `VIctory-xmem` (Mode A no-RT shadow/ambient stand-in) and engineered for larp's DXIL translator and D3D12 command recorder.
 
 ---
 
-## 1. Upstream Changes Added by `freaky-larp 2.1.1` (Differences vs. `rt-off-xmem`)
+## 1. Upstream Changes Added by `freaky-larp 3.0.6` (Updated from `2.1.1`)
 
-Compared to `rt-off-xmem` (`DekompileDisDih/larp-xmem 1.6.1`, `7312db6`), `rt-off-freaky` pulls in `freaky-larp 2.0.0 -> 2.1.1` (`7312db6..1d40a7e`):
+Compared to `freaky-larp 2.1.1` (`1d40a7e`), `freaky-larp 3.0.6` (`31b1f12`) adds:
+- **FSR 3.1 / RDNA 2-3 fixes (`31b1f12`, `e99f6e1`, `9f0daa8`):** Sanitizes FSR `pre_exposure` to `1.0` (fixes blown-out/white screen on RDNA), pins FSR 3.1 via `ffxOverrideVersion` when `LARP_FSR4_MODEL=off`, and gates WAR barrier narrowing to Wine.
+- **Deferred thin command lists & coalescing (`2f3d8e6`, `052ecfd`, `07806a5`, `151e9c3`, `f9b3886`):** Ports `LARP_DEFER_LISTS` (`thin.rs`), dynamic load-aware list coalescing, consecutive cut-free same-queue submission merging under `LARP_SUBMIT_AHEAD`, and `FastMap` texture registry + batched `texevents`/`mips` locking.
+- **Engine, barrier, loader & shader fixes (`147d54f`, `1fc386e`, `ef53d46`, `e1bf467`, `08a14ff`, `89b1a34`, `e340a1a`, `d170cd9`):** RAR barrier elision, 1-atomic indirect clamp, parallel ≥16 MiB detiles, SM 6.6 `PS_DeferredTextured` & `CS_ShadowRenderTiledCascades`, `LARP_JOBPOOL_SCALE=4`, black phone photo `COPY_SOURCE` barrier fix, off-lock GPU memory release (`#6276`), plugin DLL auto-loading, and F9 overlay Upscaler/Frame Gen rows + MangoHud line graph.
+
+Earlier `freaky-larp 2.0.0 -> 2.1.1` (`7312db6..1d40a7e`) changes remain intact:
 
 - **Direct ReBAR `GPU_UPLOAD` VRAM writes (`7cf388d`, `a689de1`, `a2c5c9d`, `1d40a7e`):**
   - Adds `Host::uav_buffer_gpu_upload()` (probing `D3D12_OPTIONS16.GPUUploadHeapSupported` with automatic fallback on non-ReBAR GPUs) and enables `LARP_REBAR_BUFOBJ` and `LARP_REBAR_TAKEN` by default on ReBAR-capable GPUs for direct CPU→VRAM buffer object and non-readback taken-buffer writes.
@@ -29,7 +35,7 @@ Compared to `rt-off-xmem` (`DekompileDisDih/larp-xmem 1.6.1`, `7312db6`), `rt-of
 
 ---
 
-## 2. RDNA 1 Compatibility Layer (Added over `freaky-larp 2.1.1`)
+## 2. RDNA 1 Compatibility Layer (Added over `freaky-larp 3.0.6`)
 
 AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack three hardware D3D12 features assumed by upstream `larp` and `freaky-larp`: **SM 6.6 Mesh Shaders**, **`SV_Barycentrics`**, and **DXR Tier 1.1 inline ray tracing**.
 

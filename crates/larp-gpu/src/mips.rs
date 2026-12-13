@@ -751,7 +751,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
-    with_mips(|m| {
+    // Made (and zeroed) before the lock: every way through below keeps it,
+    // and zeroing megabytes under `MIPS` held up the other threads.
+    let memory = Memory::zeroed(len as usize);
+    with_mips(move |m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
             Err(kind) => {
@@ -802,7 +805,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -2416,6 +2418,24 @@ thread_local! {
 /// (`Host::mips_send`, after its list is on the graphics queue): a loaded
 /// handle's levels are read on the card from here on ([`level_image`]),
 /// and its upload memory goes.
+/// Batched [`sent`]: marks all submitted mip handles sent under one `HANDLES`
+/// lock acquisition (`larpcity/larp#5698`).
+pub(crate) fn sent_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    with_mips(|m| {
+        for &handle in handles {
+            if let Ok(r) = record(m, handle)
+                && let Some(l) = r.loaded.as_mut()
+            {
+                l.unsent = None;
+                l.sent = true;
+            }
+        }
+    });
+}
+
 pub(crate) fn sent(handle: u64) {
     with_mips(|m| {
         if let Ok(r) = record(m, handle)

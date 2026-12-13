@@ -213,6 +213,14 @@ export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 
 dlss_symlinks=()
+d4r_staged=0
+# If an older linux.env has LARP_FRAME_GENERATOR="auto", unset it so GPU
+# defaults (and larp.exe's built-in auto-selection) apply cleanly.
+_fg_init="${LARP_FRAME_GENERATOR:-}"
+if [[ "${_fg_init,,}" == "auto" ]]; then
+  unset LARP_FRAME_GENERATOR
+fi
+
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
@@ -246,10 +254,46 @@ case "$GPU_VENDOR" in
     # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
     # RADV is not: keep it.
     export LARP_AMD_GLASS_PREPASS="${LARP_AMD_GLASS_PREPASS:-1}"
+    # On >=6C/12T CPUs with AMD RADV, unlock native Async Compute
+    # (LARP_SUBRENDER_WORKERS=5) paired with deferred size-threshold command-list
+    # coalescing (LARP_DEFER_LISTS=1 + LARP_COALESCE_THIN_LISTS=1) and
+    # submit-ahead batch merging (LARP_SUBMIT_AHEAD=1). Verified +29% in dense
+    # 10k-draw city scenes and p99 58.6 -> 53.7 ms / delta p95 10.0 ms; explicit
+    # env vars still override.
+    if [[ "$(nproc 2>/dev/null || echo 0)" -ge 12 ]]; then
+      export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-5}"
+      export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
+      export LARP_COALESCE_THIN_LISTS="${LARP_COALESCE_THIN_LISTS:-1}"
+      export LARP_SUBMIT_AHEAD="${LARP_SUBMIT_AHEAD:-1}"
+    fi
+    # Detect RDNA 4 (GFX12: 0x75xx) and RDNA 2 (GFX10.3) once:
+    # - RDNA 4 defaults to FSR 4 (FP8).
+    # - RDNA 3 defaults to FSR 3.1 (FSR 4 INT8 opt-in).
+    # - RDNA 2 has no WMMA hardware, so FSR 4 is disabled and forced to FSR 3.1.
+    _is_rdna4=0
+    _is_rdna2=0
+    for _dev in /sys/class/drm/card*/device; do
+      [[ -r "$_dev/vendor" && -r "$_dev/device" ]] || continue
+      [[ "$(cat "$_dev/vendor" 2>/dev/null)" == "0x1002" ]] || continue
+      _did="$(cat "$_dev/device" 2>/dev/null)"
+      case "${_did,,}" in
+        0x75*) _is_rdna4=1 ;;
+        0x73a*|0x73b*|0x73c*|0x73d*|0x73e*|0x73f*|0x163f|0x1435|0x1681|0x164d|0x1506|0x164e)
+          _is_rdna2=1 ;;
+      esac
+    done
     # FSR 4 in place of FSR 3.1, when this Proton can (larp_proton_has_fsr4).
     fsr4_model="${LARP_FSR4_MODEL:-}"
-    if [[ -z "$fsr4_model" && "${LARP_FSR4_INT8:-0}" == "1" ]]; then
+    if [[ "$_is_rdna2" -eq 1 ]]; then
+      fsr4_model="off"
+    elif [[ -z "$fsr4_model" && "${LARP_FSR4_INT8:-0}" == "1" ]]; then
       fsr4_model="int8"
+    elif [[ -z "$fsr4_model" ]]; then
+      if [[ "$_is_rdna4" -eq 1 ]]; then
+        fsr4_model="fp8"
+      else
+        fsr4_model="off"
+      fi
     fi
     case "${fsr4_model,,}" in
       int8)
@@ -263,9 +307,19 @@ case "$GPU_VENDOR" in
         esac
         ;;
       off|none|3.1)
-        unset PROTON_FSR4_UPGRADE PROTON_FSR4_RDNA3_UPGRADE FSR4_MODEL
+        export LARP_FSR4_MODEL="off"
+        export PROTON_FSR4_UPGRADE=0
+        export PROTON_FSR4_RDNA3_UPGRADE=0
+        export PROTON_FFX4_UPGRADE=0
+        unset FSR4_MODEL
+        # Proton copies amdxcffx64.dll into the Wine prefix on FSR 4 runs; remove
+        # any stale copy and disable the DLL override so FidelityFX stays on FSR 3.1.
+        rm -f "$WINEPREFIX/drive_c/windows/system32/amdxcffx64.dll" \
+              "$WINEPREFIX/drive_c/windows/system32/umu/amdxcffx64.dll" \
+              "$WINEPREFIX/drive_c/windows/syswow64/amdxcffx64.dll" 2>/dev/null || true
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}amdxcffx64=d"
         ;;
-      fp8|"")
+      fp8)
         if larp_proton_has_fsr4 "$PROTON_DIR"; then
           export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
         fi
@@ -286,6 +340,19 @@ case "$GPU_VENDOR" in
         *) export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL},transfer_queue" ;;
       esac
     fi
+    # D4R: NVIDIA's DLSS on the Radeon through d4r (larp_d4r_ready).
+    # Only stage d4r + VK_LAYER_NVXRT_nvx when the user actually picked d4r
+    # upscaling or dlss frame generation, so switching back to FSR cleanly
+    # unstages d4r's symlinks and Vulkan layer.
+    if larp_d4r_ready "$LARP_LINUX_D4R_DIR"; then
+      export LARP_UPSCALER="${LARP_UPSCALER:-d4r}"
+      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      _upscaler_lc="${LARP_UPSCALER:-}"
+      _fg_lc="${LARP_FRAME_GENERATOR:-}"
+      if [[ "${_upscaler_lc,,}" == "d4r" || "${_fg_lc,,}" == "dlss" ]]; then
+        d4r_staged=1
+      fi
+    fi
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
       export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
@@ -297,22 +364,9 @@ case "$GPU_VENDOR" in
       LARP_XESS_PATH="$(larp_to_wine_path "$REPO_ROOT/bin/xess")"
       export LARP_XESS_PATH
     fi
-    # AMD RDNA 2 (GFX10.3) auto-workarounds under RADV:
+    # AMD RDNA 2 (GFX10.3) auto-workarounds under RADV (_is_rdna2 detected above):
     # - LARP_RT_COPY_SRV=1 fixes corrupted host RT position copies on RDNA 2.
     # - LARP_BARRIER_PFP_SYNC=1 prevents progressive corruption on Mesa 26.3+ RADV.
-    _is_rdna2=0
-    for _dev in /sys/class/drm/card*/device; do
-      [[ -r "$_dev/vendor" && -r "$_dev/device" ]] || continue
-      [[ "$(cat "$_dev/vendor" 2>/dev/null)" == "0x1002" ]] || continue
-      _did="$(cat "$_dev/device" 2>/dev/null)"
-      _did="${_did,,}"
-      case "$_did" in
-        0x73a*|0x73b*|0x73c*|0x73d*|0x73e*|0x73f*|0x163f|0x1435|0x1681|0x164d|0x1506|0x164e)
-          _is_rdna2=1
-          break
-          ;;
-      esac
-    done
     if [[ "$_is_rdna2" -eq 1 ]]; then
       export LARP_RT_COPY_SRV="${LARP_RT_COPY_SRV:-1}"
       if [[ -z "${LARP_BARRIER_PFP_SYNC:-}" ]]; then
@@ -349,11 +403,26 @@ case "${LARP_HDR:-auto}" in
       export PROTON_ENABLE_WAYLAND="${PROTON_ENABLE_WAYLAND:-1}"
       export PROTON_ENABLE_HDR="${PROTON_ENABLE_HDR:-1}"
     fi
+    unset LARP_HDR
     ;;
   off|0|false|no)
     export PROTON_ENABLE_HDR=0
     ;;
 esac
+
+# D4R's runtime beside larp.exe (links only; removed again when it is not wanted).
+if [[ "$d4r_staged" == 1 ]]; then
+  # A read-only larp.exe folder (an AppImage's): a copy where the links can go.
+  LARP_EXE="$(larp_d4r_exe "$LARP_EXE" "$LARP_LINUX_DATA/bin")"
+fi
+larp_stage_d4r "$(dirname "$LARP_EXE")" "$LARP_LINUX_D4R_DIR" "$d4r_staged" "$PROTON_DIR"
+if [[ "$d4r_staged" == 1 ]]; then
+  # d4r's CUDA bridge (Proton disables nvcuda on AMD) and dxvk-nvapi beside
+  # larp.exe, for NGX only: DXGI keeps the real AMD GPU.
+  export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}nvcuda=b;nvapi64=n"
+  # d4r's DLSS frame generation layer, in the device from the start.
+  larp_d4r_fg_layer "$LARP_LINUX_D4R_DIR"
+fi
 
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
@@ -362,6 +431,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
+  "$LARP_LINUX_D4R_DIR" \
   "${dlss_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
@@ -380,6 +450,15 @@ case "${LARP_CONSOLE:-}" in
     RUN_ARGS+=("--console" "$LARP_CONSOLE")
     ;;
 esac
+if [[ "${LARP_STREAM_BUDGET:-}" =~ ^[0-9]+$ ]] && (( LARP_STREAM_BUDGET > 0 )); then
+  _has_stream_budget=0
+  for _a in "${PASS_ARGS[@]}"; do
+    [[ "$_a" == "--stream-budget" || "$_a" == --stream-budget=* ]] && _has_stream_budget=1
+  done
+  if [[ "$_has_stream_budget" -eq 0 ]]; then
+    RUN_ARGS+=("--stream-budget" "$LARP_STREAM_BUDGET")
+  fi
+fi
 RUN_ARGS+=("${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
@@ -394,12 +473,14 @@ LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
+LARP_LINUX_D4R_DIR:           $LARP_LINUX_D4R_DIR (staged: $d4r_staged)
 LARP_UPSCALER:                ${LARP_UPSCALER:-}
 LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
+LARP_STREAM_BUDGET:           ${LARP_STREAM_BUDGET:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
@@ -494,10 +575,68 @@ if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "
   fi
 fi
 
+SYSMON_PID=""
+SYSMON_FILE="${LARP_LINUX_LOG%.log}.sysmon.tsv"
+THREADS_FILE="${LARP_LINUX_LOG%.log}.threads.tsv"
+# Opt-in 1 Hz CPU/GPU + 5 s per-thread telemetry (LARP_SYSMON=1) for bench_report.py.
+if [[ "$DRY_RUN" -eq 0 && "${LARP_SYSMON:-0}" == "1" ]]; then
+  (
+    _gpu_busy_path=""
+    for _p in /sys/class/drm/card*/device/gpu_busy_percent; do
+      [[ -r "$_p" ]] && { _gpu_busy_path="$_p"; break; }
+    done
+    _has_nv=0
+    if [[ -z "$_gpu_busy_path" ]] && command -v nvidia-smi >/dev/null 2>&1; then
+      _has_nv=1
+    fi
+    printf 'epoch\tcpu_pct\tgpu_pct\n' > "$SYSMON_FILE"
+    printf 'epoch\tpcpu\tcomm\n' > "$THREADS_FILE"
+    read -r _ _u1 _n1 _s1 _i1 _w1 _q1 _sq1 _st1 _ < /proc/stat
+    _prev_idle=$((_i1 + _w1))
+    _prev_tot=$((_u1 + _n1 + _s1 + _i1 + _w1 + _q1 + _sq1 + _st1))
+    _tick=0
+    while sleep 1; do
+      _tick=$((_tick + 1))
+      _ep="$(date +%s)"
+      read -r _ _u2 _n2 _s2 _i2 _w2 _q2 _sq2 _st2 _ < /proc/stat
+      _idle=$((_i2 + _w2))
+      _tot=$((_u2 + _n2 + _s2 + _i2 + _w2 + _q2 + _sq2 + _st2))
+      _dt=$((_tot - _prev_tot))
+      _di=$((_idle - _prev_idle))
+      _cpu=0
+      if (( _dt > 0 )); then
+        _cpu=$(( (100 * (_dt - _di)) / _dt ))
+      fi
+      _prev_idle=$_idle
+      _prev_tot=$_tot
+      _gpu="-"
+      if [[ -n "$_gpu_busy_path" ]]; then
+        _gpu="$(cat "$_gpu_busy_path" 2>/dev/null || printf '-')"
+      elif [[ "$_has_nv" -eq 1 ]]; then
+        _gpu="$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n 1 | tr -d ' ' || printf '-')"
+      fi
+      printf '%s\t%s\t%s\n' "$_ep" "$_cpu" "$_gpu" >> "$SYSMON_FILE"
+      if (( _tick % 5 == 0 )); then
+        _lpid="$(pgrep -n -f 'larp\.exe' 2>/dev/null || true)"
+        if [[ -n "$_lpid" ]]; then
+          ps -L -p "$_lpid" -o pcpu=,comm= 2>/dev/null | awk -v ep="$_ep" '$1+0 >= 2.0 { printf "%s\t%s\t%s\n", ep, $1, $2 }' >> "$THREADS_FILE" || true
+        fi
+      fi
+    done
+  ) &
+  SYSMON_PID=$!
+  trap '[[ -n "${SYSMON_PID:-}" ]] && kill "$SYSMON_PID" 2>/dev/null || true' EXIT INT TERM
+fi
+
 set +e
 "${LAUNCH_CMD[@]}"
 UMU_RC=$?
 set -e
+if [[ -n "${SYSMON_PID:-}" ]]; then
+  kill "$SYSMON_PID" 2>/dev/null || true
+  wait "$SYSMON_PID" 2>/dev/null || true
+  SYSMON_PID=""
+fi
 
 sleep 0.2
 LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX_LOG" | tail -n 1 | tr -d '\r')"

@@ -40,12 +40,15 @@ pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
     ("midnight", [[10.0, 12.0, 30.0], [26.0, 30.0, 64.0], [6.0, 8.0, 22.0], [14.0, 16.0, 38.0]]),
 ];
 
+/// Default background colour index (`"violet"`) when `LARP_PANEL_COLOR` is unset.
+const DEFAULT_COLOUR: u8 = 7;
+
 /// The background's colour at its corners.
 pub fn background() -> [[f32; 3]; 4] {
     let mut i = COLOUR.load(Ordering::Relaxed);
     if i == u8::MAX {
         let wanted = var("panel_color").unwrap_or_default();
-        i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
+        i = COLOURS.iter().position(|c| c.0 == wanted.trim()).map_or(DEFAULT_COLOUR, |idx| idx as u8);
         COLOUR.store(i, Ordering::Relaxed);
     }
     COLOURS[usize::from(i).min(COLOURS.len() - 1)].1

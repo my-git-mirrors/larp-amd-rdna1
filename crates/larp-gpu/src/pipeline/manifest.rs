@@ -49,7 +49,17 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 37] = [
+    "LARP_DLSS_PRESET",
+    "LARP_MIRROR_BUDGET_US",
+    "LARP_DEFER_LISTS",
+    "LARP_COALESCE_THIN_LISTS",
+    "LARP_THIN_PRIORITY",
+    "LARP_INLINE_SMALL_COPIES",
+    "LARP_SCOPED_COPY_BARRIER",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_JOBPOOL_LOG",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,6 +79,31 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
+    // recording-thread count (`apps/larp` `subrender`): neither reaches a
+    // pipeline's description, so live A/B of either keeps the manifest.
+    "LARP_DSP_REVERB",
+    "LARP_SUBRENDER_WORKERS",
+    // The input mapping and button prompts, and the mouse and driving knobs
+    // with them: the play launchers set different values of the first four
+    // (mnk/pad, keys/xbox/playstation) and of the last two between them, and
+    // all of them are read in `larp_hle`'s input module (`gameinput`) or in
+    // the host's window - none reaches a pipeline's description or a
+    // translation's settings. Leaving them in the identity threw the warm
+    // manifest away every time a run switched between launchers (say
+    // keyboard/mouse to a pad), and the whole description of the drawn
+    // pipelines was then made again: a minute or more of worker time, on
+    // every change of controller.
+    "LARP_CONTROLS",
+    "LARP_PROMPTS",
+    "LARP_MOUSE_CAMERA",
+    "LARP_KEYBOARD_DRIVING",
+    "LARP_VEHICLE_AUTO_CENTER",
+    // The view-age switch (`texevents`): whether a streamed texture's view
+    // is made ahead and its slot held, or the young ones only counted. It
+    // is read at record time and reaches no pipeline's description, so an
+    // A/B of it keeps the manifest.
+    "LARP_VIEW_AGE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -685,6 +720,59 @@ mod tests {
         }
     }
 
+    /// The view-age switch is read only where lists are recorded
+    /// (`texevents`), so an A/B of it - every word it takes, in either
+    /// spelling of the name, set or cleared - keeps the warm manifest and
+    /// leaves the identity's bytes as they were.
+    #[test]
+    fn the_view_age_switch_keeps_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_VIEW_AGE", "Larp_View_Age"] {
+            assert!(!affects_blobs(OsStr::new(key)), "{key}");
+            for value in ["0", "1", "off", "on", ""] {
+                let mut switched = base.clone();
+                switched.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(switched.identity(), base.identity(), "{key}={value:?} changed the identity");
+                let entries = decode(&bytes, &switched.identity())
+                    .unwrap_or_else(|| panic!("{key}={value:?} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
+        }
+    }
+
+    /// The launchers' input mapping and button prompts (and the mouse and
+    /// driving knobs they also set) are read only by `larp_hle`'s input
+    /// module and the host's window, so switching launcher - keyboard/mouse
+    /// to a pad, keys to xbox prompts - keeps the warm manifest, where it
+    /// used to throw it away and describe every drawn pipeline again.
+    #[test]
+    fn input_mapping_and_prompts_keep_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for (key, value) in [
+            ("LARP_CONTROLS", "mnk"),
+            ("LARP_CONTROLS", "pad"),
+            ("LARP_PROMPTS", "keys"),
+            ("LARP_PROMPTS", "xbox"),
+            ("LARP_PROMPTS", "playstation"),
+            ("LARP_MOUSE_CAMERA", "direct"),
+            ("LARP_KEYBOARD_DRIVING", "1"),
+            ("LARP_VEHICLE_AUTO_CENTER", "0"),
+        ] {
+            let mut recording = base.clone();
+            recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            let entries = decode(&bytes, &recording.identity())
+                .unwrap_or_else(|| panic!("{key}={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
+        // A description input still changes the identity.
+        let mut changed = base.clone();
+        changed.env.extend(blob_env(
+            [("LARP_SHADER_REPLACE", "1")].into_iter().map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        ));
+        assert!(decode(&bytes, &changed.identity()).is_none());
+    }
     /// The stall, stack-dump and watchdog switches only change what a run
     /// reports or whether the title's watchdog may end it, so turning one on
     /// for a diagnostic run keeps the normal run's manifest, and the other

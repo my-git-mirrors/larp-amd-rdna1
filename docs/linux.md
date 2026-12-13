@@ -92,6 +92,27 @@ Once configured, you can start the game simply with:
 
 ---
 
+## Launcher Mods & Playtime
+
+### Mods (`<LARP_HOME>/plugins/`)
+
+The GUI launcher's **`MODS`** tab manages external 64-bit Windows DLL plugins that `larp.exe` auto-loads from `<LARP_HOME>/plugins/` (`~/.local/share/larp/plugins/` by default, or `$LARP_HOME/plugins` when that is set). The runtime must be a `freaky-larp` build with `<LARP_HOME>/plugins/` auto-loading; otherwise the DLLs stay on disk but are never loaded.
+
+- **Install Mod (`.zip` / `.dll`)…** copies a `.dll` into the plugins folder, or extracts a `.zip` mod archive there. A top-level `plugins/` folder is stripped, so archives packaged for the plugins folder install correctly, and `readme.txt` / `readme.md` entries are skipped. Entries that resolve outside the plugins folder (`..`, absolute paths) abort the install with an error instead of being written elsewhere.
+- **Enabled** toggles a mod by renaming `name.dll` to `name.dll.disabled` and back. Companion folders (for example `name/config.ini`) are left in place, and disabled DLLs are ignored by the runtime.
+- **Remove** deletes the plugin DLL only; companion config folders stay behind, so reinstalling the mod keeps its settings.
+- **Open Plugins Folder** creates the folder if needed and opens it in your file manager. **Refresh** rescans it, as every install, toggle and removal does automatically.
+
+Installing, toggling and removing are refused while a game session is running; stop the game first. Changes take effect on the next launch, because the runtime loads plugins at startup.
+
+### Playtime Tracker
+
+The launcher shows accumulated playtime above the **`PLAY`** button (`Playtime: 45m` below an hour, `Playtime: 12.4 hrs` from an hour onwards). It counts sessions started from the launcher and sessions started outside it, such as a Steam shortcut, by checking for a running game every 2 seconds. Sessions shorter than 5 seconds are ignored, so a launch that fails or is closed at once does not count.
+
+The total is stored in `~/.config/larp/playtime.json` (next to `linux.env`, or beside `LARP_ENV_FILE` when that is set) as `{"total_seconds": <seconds>}`; edit or delete that file to adjust or reset it.
+
+---
+
 ## GPU & Driver Notes
 
 ### NVIDIA

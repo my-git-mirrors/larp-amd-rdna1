@@ -13,6 +13,7 @@ Supports `--selftest` for headless CI validation.
 from __future__ import annotations
 
 import codecs
+import json
 import math
 import os
 import re
@@ -31,6 +32,7 @@ LAUNCH_ROOT = Path(os.environ.get("LARP_LAUNCH_ROOT", str(HERE.parent.parent))).
 CONFIG_PATH = Path(
     os.environ.get("LARP_ENV_FILE", str(Path.home() / ".config/larp/linux.env"))
 ).expanduser()
+PLAYTIME_PATH = CONFIG_PATH.parent / "playtime.json"
 
 RESOLUTIONS = ["3440x1440", "2560x1080", "2560x1440", "1920x1080", "3840x2160", "5120x1440", "1664x936"]
 UPSCALERS = ["fsr", "dlss", "none"]
@@ -355,6 +357,7 @@ QPushButton#play { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 """ +
 QPushButton#play:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #ff7aa0, stop:1 #ffb56e); }
 QPushButton#play:disabled { background: rgba(255,255,255,0.12); color: rgba(255,255,255,0.4); }
 QLabel#status { color: rgba(255,255,255,0.72); }
+QLabel#playtime { font-size: 12pt; font-weight: 600; color: rgba(255,255,255,0.85); }
 QLabel#chip { background: rgba(14,15,20,0.75); border: 1px solid rgba(255,255,255,0.16); border-radius: 4px;
     padding: 5px 12px; color: #f1f2f4; font-size: 9pt; font-weight: 600; }
 QPlainTextEdit { background: rgba(8,8,11,0.88); border: 1px solid rgba(255,255,255,0.08); border-radius: 6px;
@@ -447,10 +450,170 @@ def detect_gpu_arch() -> str:
     return best
 
 
+# AMD cards d4r runs NVIDIA's DLSS on: RDNA4 / RDNA3 on its kernels, RDNA2
+# (RX 6000) on its Vulkan engine without matrix units (experimental).
+D4R_ARCHES = ("rdna4", "rdna3", "rdna2")
+# The ones d4r's DLSS frame generation runs on (its installer sets it up
+# only there).
+D4R_FG_ARCHES = ("rdna4", "rdna3")
+
+
+def auto_frame_generator(arch: str, upscaler: str) -> str:
+    """The frame generator 'Auto' takes: DLSS under DLSS, and under D4R where d4r has DLSS-G; else FSR."""
+    if upscaler == "dlss" or (upscaler == "d4r" and arch in D4R_FG_ARCHES):
+        return "dlss"
+    return "fsr"
+
+
+def default_dlss_preset(arch: str) -> str:
+    """The DLSS preset a new setup starts with: M (DLSS 4.5), K (DLSS 4) on RX 6000, where d4r runs M only in Performance."""
+    return "K" if arch == "rdna2" else "M"
+
+# NVIDIA's DLSS presets the launcher offers (LARP_DLSS_PRESET), with the
+# DLSS generation each is and the quality mode NVIDIA picks it for.
+DLSS_PRESETS = [
+    ("Auto (NVIDIA's pick for the quality mode)", "auto"),
+    ("K: DLSS 4 (Native / Quality / Balanced)", "K"),
+    ("M: DLSS 4.5 (Performance)", "M"),
+    ("L: DLSS 4.5 (Ultra Performance, 4K)", "L"),
+    ("E: DLSS 3 CNN (lightest, for RX 6000)", "E"),
+]
+DLSS_PRESET_ABOUT = {
+    "K": "DLSS 4, the first transformer model. NVIDIA's pick for Native, Quality and Balanced. Faster than M and L.",
+    "M": "DLSS 4.5, the second-generation transformer model. NVIDIA's pick for Performance: sharper in motion, costs more.",
+    "L": "DLSS 4.5, tuned for the lowest render sizes. NVIDIA's pick for Ultra Performance and 4K output; costs the most.",
+    "E": "DLSS 3, the older CNN model. Softer than K, but the lightest: d4r's pick for RX 6000.",
+}
+
+
+def auto_dlss_preset(scale: str) -> str:
+    """The preset larp's Auto takes for an upscaler quality mode (NVIDIA's pick, as larp_gpu::dlss::auto_preset)."""
+    s = scale.strip().lower()
+    if s == "ultra performance":
+        return "L"
+    if s == "performance":
+        return "M"
+    return "K"
+
+
+def dlss_preset_generation(preset: str) -> str:
+    return {"K": "DLSS 4", "M": "DLSS 4.5", "L": "DLSS 4.5", "E": "DLSS 3"}.get(preset.upper(), "")
+
+
+def d4r_support(arch: str) -> list[tuple[str, str, str]]:
+    """What runs on this GPU: (feature, verdict, how), verdict 'yes', 'slower' or 'no'."""
+    if arch == "nvidia":
+        return [
+            ("K: DLSS 4", "yes", "NVIDIA DLSS, on the card's Tensor cores."),
+            ("M: DLSS 4.5", "yes", "NVIDIA DLSS, on the card's Tensor cores (FP8 on RTX 40/50)."),
+            ("L: DLSS 4.5", "yes", "NVIDIA DLSS, on the card's Tensor cores (FP8 on RTX 40/50)."),
+            ("E: DLSS 3", "yes", "NVIDIA DLSS, on the card's Tensor cores."),
+            ("DLSS frame generation", "yes", "NVIDIA DLSS-G (RTX 40/50)."),
+        ]
+    if arch == "rdna4":
+        return [
+            ("K: DLSS 4", "yes", "D4R: d4r's native RDNA4 kernels (WMMA)."),
+            ("M: DLSS 4.5", "yes", "D4R: native FP8 WMMA on RDNA4."),
+            ("L: DLSS 4.5", "yes", "D4R: native FP8 WMMA on RDNA4."),
+            ("E: DLSS 3", "yes", "D4R: d4r's Vulkan engine."),
+            ("DLSS frame generation", "yes", "D4R: NVIDIA DLSS-G, full model."),
+        ]
+    if arch == "rdna3":
+        return [
+            ("K: DLSS 4", "yes", "D4R: d4r's native RDNA3 kernels (WMMA)."),
+            ("M: DLSS 4.5", "slower", "D4R: native kernels with FP8 emulated on 16-bit WMMA (RDNA3 has no FP8): works, costs more than on RX 9000."),
+            ("L: DLSS 4.5", "slower", "D4R: FP8 emulated on 16-bit WMMA; the heaviest preset, best kept for 4K Ultra Performance."),
+            ("E: DLSS 3", "yes", "D4R: d4r's Vulkan engine."),
+            ("DLSS frame generation", "yes", "D4R: NVIDIA DLSS-G, Lite model."),
+        ]
+    if arch == "rdna2":
+        return [
+            ("K: DLSS 4", "slower", "D4R (experimental): d4r's Vulkan engine on v_dot2 (RX 6000 has no matrix units). Costs several ms per frame at 1440p/4K."),
+            ("M: DLSS 4.5", "slower", "D4R (experimental): only in Performance mode, on v_dot2 and int8; in the other modes d4r runs K instead."),
+            ("L: DLSS 4.5", "no", "d4r runs K instead on RX 6000 (L would take seconds per frame)."),
+            ("E: DLSS 3", "yes", "D4R: d4r's Vulkan engine, the lightest preset on RX 6000 and d4r's pick there."),
+            ("DLSS frame generation", "no", "d4r's DLSS-G needs RX 7000 or RX 9000: use FSR frame generation."),
+        ]
+    why = "D4R needs an AMD RX 6000 (RDNA2), RX 7000 (RDNA3) or RX 9000 (RDNA4) card."
+    return [(f, "no", why) for f in ("K: DLSS 4", "M: DLSS 4.5", "L: DLSS 4.5", "E: DLSS 3", "DLSS frame generation")]
+
+
+def d4r_dir(larp_home: str) -> Path:
+    """Where linux/run.sh takes D4R's runtime from (LARP_LINUX_D4R_DIR, else <data>/d4r)."""
+    named = os.environ.get("LARP_LINUX_D4R_DIR", "").strip()
+    return Path(named).expanduser() if named else Path(larp_home).expanduser() / "d4r"
+
+
+D4R_CORE_FILES = ("d4r/nvngx.dll", "d3d12.dll", "d3d12core.dll", "d4r/d4r.ini", "d4r/nvngx_dlss.dll")
+
+
+def d4r_needs_setup(root: Path) -> bool:
+    """True when the D4R runtime in root is missing or lacks a file the game needs (setup --d4r makes it)."""
+    return any(not (root / f).exists() for f in D4R_CORE_FILES)
+
+
+def d4r_install_state(root: Path, arch: str = "rdna4") -> list[str]:
+    """Problems with the D4R runtime in root (empty: installed and complete)."""
+    if not (root / "d4r" / "nvngx.dll").is_file():
+        return ["Not installed yet: the launcher installs it when you press Play with D4R chosen (or Settings > Setup)."]
+    missing = [f for f in D4R_CORE_FILES if not (root / f).exists()]
+    problems = [f"Incomplete (missing {', '.join(missing)}): Play or Setup installs it again."] if missing else []
+    if arch in D4R_FG_ARCHES and not (root / "d4r" / "fg" / "dlssg" / "nvngx_dlssg.dll").is_file():
+        problems.append("DLSS frame generation was not set up by d4r's installer: run Setup again.")
+    if arch == "rdna2" and not (root / "d4r" / "engine" / ".d4r-models").is_file():
+        problems.append("d4r's engine models (what RX 6000 runs DLSS on) were not built: run Setup again.")
+    return problems
+
+
+def d4r_setup_status(line: str) -> str | None:
+    """The launcher's status for a line of setup.sh --d4r: its "==> D4R" steps and download progress."""
+    text = line.strip()
+    step = re.match(r"==> D4R \[(\d)/(\d)\] (.*)", text)
+    if step:
+        detail = step.group(3).split(": ")[0].split(". ")[0].rstrip(".")
+        if "several minutes" in step.group(3):
+            detail += " (several minutes, once)"
+        return f"Installing D4R, step {step.group(1)} of {step.group(2)}: {detail}…"
+    got = re.match(r"downloaded (\d+) MB of about (\d+) MB", text)
+    if got:
+        return f"Installing D4R, step 1 of 4: downloading d4r, {got.group(1)} of {got.group(2)} MB…"
+    if text.startswith("==> D4R ready"):
+        return "D4R installed" + (", with a warning (see Live Output)" if "warning" in text else "") + "."
+    if text.startswith("==> D4R failed"):
+        return "D4R could not be installed: see Live Output."
+    return None
+
+
+def d4r_last_run(log_text: str) -> tuple[str, str] | None:
+    """The preset d4r ran for the last DLSS feature in its log and how (as larp_gpu::dlss::d4r_ran)."""
+    at = log_text.rfind("NVSDK_NGX_D3D12_CreateFeature(feature=1)")
+    if at < 0:
+        return None
+    lines = log_text[at:].splitlines()
+    m = re.search(r"preset=(\d+)", lines[0])
+    ran = chr(ord("A") + int(m.group(1)) - 1) if m and 1 <= int(m.group(1)) <= 15 else None
+    how = "NVIDIA's network on d4r's kernels"
+    for line in lines[1:]:
+        if "CreateFeature(feature=" in line and "CUDA_CreateFeature" not in line:
+            break
+        hit = re.search(r"runs preset ([A-Z])\b", line)
+        if hit:
+            ran, how = hit.group(1), "d4r's Vulkan engine"
+            continue
+        hit = re.search(r"the feature runs ([A-Z])\b", line)
+        if hit:
+            ran = hit.group(1)
+    return (ran, how) if ran else None
+
+
 def upscaler_options(arch: str) -> list[tuple[str, str]]:
     """Returns valid Upscaler choices for the detected GPU architecture."""
     if arch == "nvidia":
         return [("DLSS", "dlss"), ("FSR", "fsr"), ("Game Default", "off")]
+    if arch == "rdna2":
+        return [("FSR", "fsr"), ("D4R (DLSS on Radeon, experimental on RX 6000)", "d4r"), ("Game Default", "off")]
+    if arch in D4R_ARCHES:
+        return [("FSR", "fsr"), ("D4R (DLSS 4.5 on Radeon)", "d4r"), ("Game Default", "off")]
     return [("FSR", "fsr"), ("Game Default", "off")]
 
 
@@ -458,6 +621,8 @@ def fg_generator_options(arch: str) -> list[tuple[str, str]]:
     """Returns valid Frame Generator choices for the detected GPU architecture."""
     if arch == "nvidia":
         return [("Auto", "auto"), ("DLSS", "dlss"), ("FSR", "fsr"), ("XeFG", "xefg")]
+    if arch in D4R_FG_ARCHES:
+        return [("Auto", "auto"), ("FSR", "fsr"), ("XeFG", "xefg"), ("DLSS (D4R)", "dlss")]
     return [("Auto", "auto"), ("FSR", "fsr"), ("XeFG", "xefg")]
 
 
@@ -466,7 +631,7 @@ def fg_mode_options(arch: str, generator: str) -> list[str]:
     gen = generator.lower()
     if gen == "auto":
         gen = "dlss" if arch == "nvidia" else "fsr"
-    if (arch == "nvidia" and gen == "dlss") or gen == "xefg":
+    if (arch in ("nvidia", *D4R_FG_ARCHES) and gen == "dlss") or gen == "xefg":
         return ["2x", "3x", "4x", "off"]
     return ["2x", "off"]
 
@@ -480,7 +645,7 @@ def low_latency_options(arch: str, generator: str, fg_on: bool = True) -> list[t
     if fg_on and gen == "xefg":
         rec = "xell"
         rec_name = "Intel XeLL"
-    elif arch == "nvidia" or (fg_on and gen == "dlss"):
+    elif arch == "nvidia":
         rec = "nvapi"
         rec_name = "NVIDIA Reflex"
     else:
@@ -505,8 +670,10 @@ def fsr4_model_options(arch: str) -> list[tuple[str, str]]:
     """Returns FSR version/model dropdown choices for the detected GPU architecture."""
     if arch == "rdna4":
         return [("FSR 4 (FP8)", "fp8"), ("FSR 4 (INT8)", "int8"), ("FSR 3.1", "off")]
-    if arch in ("rdna3", "rdna2", "amd"):
-        return [("FSR 4 (INT8)", "int8"), ("FSR 3.1", "off")]
+    if arch in ("rdna3", "amd"):
+        return [("FSR 3.1", "off"), ("FSR 4 (INT8)", "int8")]
+    if arch == "rdna2":
+        return [("FSR 3.1", "off")]
     return []
 
 
@@ -605,6 +772,7 @@ class LauncherConfig:
     hud_scale: str = "100%"
     upscaler: str = "fsr"
     upscaler_scale: str = "quality"
+    dlss_preset: str = ""  # "": default_dlss_preset for the GPU
     fsr4_model: str = ""
     mip_bias: str = "auto-soft"
     sharpening: str = "0.4"
@@ -686,6 +854,8 @@ class LauncherConfig:
         cfg.hud_scale = raw.pop("LARP_HUD_SCALE", "") or "100%"
         cfg.upscaler = raw.pop("LARP_UPSCALER", cfg.upscaler)
         cfg.upscaler_scale = raw.pop("LARP_UPSCALER_SCALE", cfg.upscaler_scale)
+        preset_raw = raw.pop("LARP_DLSS_PRESET", "").strip()
+        cfg.dlss_preset = "auto" if preset_raw.lower() in ("auto", "0") else preset_raw.upper()
         legacy_int8 = raw.pop("LARP_FSR4_INT8", "") == "1"
         cfg.fsr4_model = raw.pop("LARP_FSR4_MODEL", "").strip().lower() or ("int8" if legacy_int8 else "")
         mb_raw = raw.pop("LARP_MIP_BIAS", None)
@@ -756,6 +926,10 @@ class LauncherConfig:
             env.pop("LARP_HUD_SCALE", None)
         env["LARP_UPSCALER"] = self.upscaler
         env["LARP_UPSCALER_SCALE"] = self.upscaler_scale
+        if self.upscaler in ("dlss", "d4r"):
+            env["LARP_DLSS_PRESET"] = self.dlss_preset or default_dlss_preset(detect_gpu_arch())
+        else:
+            env.pop("LARP_DLSS_PRESET", None)
         env.pop("LARP_FSR4_INT8", None)
         if self.fsr4_model:
             env["LARP_FSR4_MODEL"] = self.fsr4_model
@@ -768,7 +942,7 @@ class LauncherConfig:
             env.pop("LARP_MIP_BIAS", None)
             env.pop("LARP_SHARPENING", None)
         env["LARP_FRAME_GENERATION"] = self.frame_gen
-        if self.frame_gen != "off":
+        if self.frame_gen != "off" and self.frame_generator and self.frame_generator != "auto":
             env["LARP_FRAME_GENERATOR"] = self.frame_generator
         else:
             env.pop("LARP_FRAME_GENERATOR", None)
@@ -1032,6 +1206,136 @@ def format_bytes(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.1f} KB"
     return f"{size / (1024 * 1024):.2f} MB"
+
+
+def load_playtime_seconds(path: Path = PLAYTIME_PATH) -> float:
+    """Read accumulated playtime from JSON, falling back to 0.0 on missing/corrupt files."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return 0.0
+        val = float(data.get("total_seconds", 0.0))
+        return val if val >= 0.0 else 0.0
+    except (OSError, ValueError, TypeError):
+        return 0.0
+
+
+def _save_playtime_seconds(total: float, path: Path) -> None:
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps({"total_seconds": total}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def add_playtime_seconds(seconds: float, path: Path = PLAYTIME_PATH) -> float:
+    """Accumulate a session's seconds, ignoring sessions shorter than 5 seconds."""
+    if seconds < 5.0:
+        return load_playtime_seconds(path)
+    total = load_playtime_seconds(path) + seconds
+    _save_playtime_seconds(total, path)
+    return total
+
+
+def format_playtime(total_seconds: float) -> str:
+    """Format accumulated playtime as `Playtime: <N>m` or `Playtime: <H.1f> hrs`."""
+    if total_seconds < 3600.0:
+        return f"Playtime: {int(total_seconds // 60)}m"
+    return f"Playtime: {total_seconds / 3600.0:.1f} hrs"
+
+
+def plugins_dir(larp_home: str | Path) -> Path:
+    """Directory larp.exe auto-loads plugins (*.dll) from."""
+    return Path(larp_home).expanduser() / "plugins"
+
+
+def list_plugin_mods(larp_home: str | Path) -> list[dict]:
+    """Return installed plugins sorted by name: {'name', 'path', 'enabled', 'size'}."""
+    root = plugins_dir(larp_home)
+    mods: list[dict] = []
+    if not root.is_dir():
+        return mods
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return mods
+    for entry in entries:
+        if not entry.is_file():
+            continue
+        name = entry.name
+        enabled = True
+        if name.lower().endswith(".dll.disabled"):
+            name = name[: -len(".disabled")]
+            enabled = False
+        elif not name.lower().endswith(".dll"):
+            continue
+        try:
+            size = entry.stat().st_size
+        except OSError:
+            size = 0
+        mods.append({"name": name, "path": entry, "enabled": enabled, "size": size})
+    mods.sort(key=lambda m: m["name"].lower())
+    return mods
+
+
+def set_plugin_enabled(path: str | Path, enabled: bool) -> Path:
+    """Rename a plugin between `*.dll` and `*.dll.disabled`, keeping companion folders."""
+    path = Path(path)
+    name = path.name
+    if enabled:
+        if name.lower().endswith(".disabled"):
+            target = path.with_name(name[: -len(".disabled")])
+        else:
+            return path
+    else:
+        if name.lower().endswith(".dll") and not name.lower().endswith(".dll.disabled"):
+            target = path.with_name(name + ".disabled")
+        else:
+            return path
+    if target.exists():
+        raise FileExistsError(f"{target.name} already exists")
+    path.rename(target)
+    return target
+
+
+def _install_plugin_zip(zip_path: Path, dest_dir: Path) -> int:
+    dest_resolved = dest_dir.resolve()
+    installed = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            parts = [p for p in name.split("/") if p and p != "."]
+            if not parts or any(p == ".." for p in parts):
+                raise ValueError(f"Unsafe path in archive: {info.filename}")
+            if parts[0].lower() == "plugins":
+                parts = parts[1:]
+            if not parts:
+                continue
+            if parts[-1].lower() in ("readme.txt", "readme.md"):
+                continue
+            target = (dest_resolved / Path(*parts)).resolve()
+            if dest_resolved not in target.parents:
+                raise ValueError(f"Unsafe path in archive: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src_f, open(target, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            installed += 1
+    return installed
+
+
+def install_plugin_archive_or_dll(src: str | Path, larp_home: str | Path) -> int:
+    """Install a plugin .dll or .zip into <LARP_HOME>/plugins; returns file count."""
+    src = Path(src).expanduser()
+    dest_dir = plugins_dir(larp_home)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if src.suffix.lower() == ".dll":
+        shutil.copy2(src, dest_dir / src.name)
+        return 1
+    if src.suffix.lower() == ".zip":
+        return _install_plugin_zip(src, dest_dir)
+    raise ValueError("Only .dll or .zip mods can be installed")
 
 
 def backup_saves_to_zip(save_root: Path, zip_path: Path) -> int:
@@ -1312,6 +1616,74 @@ def run_selftest() -> int:
         assert rem_name == "MyGame" and len(rem_updated) == 1
         assert steam_shortcut.is_in_steam(fake_exe, td_p / "run.sh", home=td_p) is False
         assert not (fake_cfg / "grid" / f"{appid}_icon.png").exists()
+    # Playtime tracker: format, load/add with <5s threshold, and corrupt-file fallback
+    assert format_playtime(0.0) == "Playtime: 0m"
+    assert format_playtime(30.0) == "Playtime: 0m"
+    assert format_playtime(120.0) == "Playtime: 2m"
+    assert format_playtime(3599.0) == "Playtime: 59m"
+    assert format_playtime(3600.0) == "Playtime: 1.0 hrs"
+    assert format_playtime(5400.0) == "Playtime: 1.5 hrs"
+    with tempfile.TemporaryDirectory() as td:
+        pt = Path(td) / "playtime.json"
+        assert load_playtime_seconds(pt) == 0.0
+        assert add_playtime_seconds(3.0, pt) == 0.0  # <5s ignored
+        assert not pt.exists()
+        assert add_playtime_seconds(10.0, pt) == 10.0
+        assert add_playtime_seconds(5.0, pt) == 15.0
+        assert add_playtime_seconds(4.99, pt) == 15.0  # still ignored
+        assert load_playtime_seconds(pt) == 15.0
+        pt.write_text("not json", encoding="utf-8")
+        assert load_playtime_seconds(pt) == 0.0
+        pt.write_text('{"total_seconds": -5}', encoding="utf-8")
+        assert load_playtime_seconds(pt) == 0.0
+    # Plugin mods: list, enable/disable rename, install .dll and .zip (incl. path traversal rejection)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        home = td_p / "larp_home"
+        plug = home / "plugins"
+        plug.mkdir(parents=True)
+        (plug / "b.dll").write_bytes(b"b")
+        (plug / "a.dll.disabled").write_bytes(b"a")
+        (plug / "notes.txt").write_bytes(b"ignore")
+        assert list_plugin_mods(str(td_p / "missing")) == []
+        mods = list_plugin_mods(str(home))
+        assert [m["name"] for m in mods] == ["a.dll", "b.dll"]
+        by_name = {m["name"]: m for m in mods}
+        assert by_name["a.dll"]["enabled"] is False
+        assert by_name["b.dll"]["enabled"] is True
+        assert by_name["b.dll"]["size"] == 1
+        enabled_path = set_plugin_enabled(by_name["a.dll"]["path"], True)
+        assert enabled_path.name == "a.dll"
+        assert enabled_path.is_file()
+        assert not (plug / "a.dll.disabled").exists()
+        disabled_path = set_plugin_enabled(by_name["b.dll"]["path"], False)
+        assert disabled_path.name == "b.dll.disabled"
+        assert disabled_path.is_file()
+        assert not (plug / "b.dll").exists()
+        src_dll = td_p / "mod.dll"
+        src_dll.write_bytes(b"dll")
+        assert install_plugin_archive_or_dll(src_dll, str(home)) == 1
+        assert (plug / "mod.dll").is_file()
+        zip_path = td_p / "modpack.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("plugins/mymod.dll", b"pe")
+            zf.writestr("plugins/mymod/config.ini", b"[cfg]")
+            zf.writestr("plugins/readme.txt", b"skip me")
+            zf.writestr("plugins/readme.md", b"skip me too")
+        assert install_plugin_archive_or_dll(zip_path, str(home)) == 2
+        assert (plug / "mymod.dll").is_file()
+        assert (plug / "mymod" / "config.ini").read_bytes() == b"[cfg]"
+        assert not (plug / "readme.txt").exists()
+        assert not (plug / "readme.md").exists()
+        evil_zip = td_p / "evil.zip"
+        with zipfile.ZipFile(evil_zip, "w") as zf:
+            zf.writestr("../evil.dll", b"bad")
+        try:
+            install_plugin_archive_or_dll(evil_zip, str(home))
+            raise AssertionError("expected path traversal rejection")
+        except ValueError:
+            pass
+        assert not (plug.parent / "evil.dll").exists()
     print("larp_launcher selftest: OK")
     return 0
 
@@ -1988,6 +2360,7 @@ def run_gui() -> int:
             self._stopping = False
             self._stop_tree: list[tuple[int, int]] = []
             self._stopped_exit_code: int | None = None
+            self._session_start: float | None = None
 
             self.bg = Backdrop(self.cfg.game_exe)
             self.setCentralWidget(self.bg)
@@ -2009,7 +2382,7 @@ def run_gui() -> int:
             self.nav_group = QButtonGroup(self)
             self.nav_group.setExclusive(True)
             self.stack = QStackedWidget()
-            for idx, name in enumerate(["PLAY", "SETTINGS", "LIVE OUTPUT", "UPDATES"]):
+            for idx, name in enumerate(["PLAY", "SETTINGS", "LIVE OUTPUT", "UPDATES", "MODS"]):
                 btn = QPushButton(name)
                 btn.setObjectName("nav")
                 btn.setCheckable(True)
@@ -2188,6 +2561,24 @@ def run_gui() -> int:
             # Page 2: Graphics
             gfx_area, gv = make_page("Graphics", "Upscaling, frame generation, ray tracing & quality presets, and memory.")
 
+            # Card 0: what DLSS / D4R can run on this GPU, checked before the game starts
+            self.g_support = group(gv, "DLSS / D4R Support on This PC")
+            arch_names = {
+                "rdna4": "AMD RX 9000 (RDNA4): native FP8",
+                "rdna3": "AMD RX 7000 (RDNA3): no FP8, emulated on 16-bit WMMA",
+                "rdna2": "AMD RX 6000 (RDNA2): D4R experimental, no matrix units (d4r's Vulkan engine on v_dot2)",
+                "nvidia": "NVIDIA GeForce: native DLSS",
+            }
+            self.g_support.add(
+                "Graphics card", "", label(arch_names.get(self.gpu_arch, "Not supported by D4R"), "rowdesc", True), stacked=True
+            )
+            verdicts = {"yes": "Supported", "slower": "Supported, slower", "no": "Not supported"}
+            for feature, verdict, how in d4r_support(self.gpu_arch):
+                self.g_support.add(feature, how, label(verdicts[verdict], "rowdesc"), note=how)
+            self.d4r_state_lbl = label("", "rowdesc", True)
+            self.d4r_state_row = self.g_support.add("D4R runtime", "", self.d4r_state_lbl, stacked=True)
+            self.g_support.set_row_visible(self.d4r_state_row, self.gpu_arch in D4R_ARCHES)
+
             # Card 1: Upscaling & Frame Generation
             self.g_up = group(gv, "Upscaling & Frame Generation")
             self._up_options = upscaler_options(self.gpu_arch)
@@ -2205,10 +2596,25 @@ def run_gui() -> int:
             self.scale_cb.currentTextChanged.connect(self._on_setting_changed)
             self.scale_row = self.g_up.add("Upscaler Quality", "Higher quality is sharper; Balanced/Performance boosts FPS.", self.scale_cb)
 
+            self.dlss_preset_cb = ComboBox()
+            for lbl, val in DLSS_PRESETS:
+                self.dlss_preset_cb.addItem(lbl, val)
+            want_preset = self.cfg.dlss_preset or default_dlss_preset(self.gpu_arch)
+            dp_idx = next((i for i, (_, v) in enumerate(DLSS_PRESETS) if v == want_preset), 2)
+            self.dlss_preset_cb.setCurrentIndex(dp_idx)
+            self.dlss_preset_cb.currentIndexChanged.connect(self._on_setting_changed)
+            self.dlss_preset_row = self.g_up.add(
+                "DLSS Preset",
+                "NVIDIA's model under DLSS and D4R: K is DLSS 4, M and L are DLSS 4.5, E is DLSS 3. Also in the game's menu (F10).",
+                self.dlss_preset_cb,
+            )
+            self.dlss_preset_info = label("", "rowdesc", True)
+            self.dlss_preset_info_row = self.g_up.add("Preset in use", "", self.dlss_preset_info, stacked=True)
+
             self.fsr4_model_cb = ComboBox()
             for lbl, val in self._fsr4_options:
                 self.fsr4_model_cb.addItem(lbl, val)
-            default_model = "fp8" if self.gpu_arch == "rdna4" else "int8"
+            default_model = "fp8" if self.gpu_arch == "rdna4" else "off"
             cur_model = self.cfg.fsr4_model or default_model
             fm_idx = next((i for i, (_, v) in enumerate(self._fsr4_options) if v == cur_model), 0)
             if self._fsr4_options:
@@ -2637,14 +3043,50 @@ def run_gui() -> int:
             self._releases_loaded = False
             self._release_action_btns: list[QPushButton] = []
 
+            # Page 4: Mods
+            mods_area, mv = make_page("Mods", "Install and manage plugins that larp.exe auto-loads on launch.")
+            mods_bar = QHBoxLayout()
+            mods_bar.setSpacing(8)
+            self.install_mod_btn = QPushButton("Install Mod (.zip / .dll)…")
+            self.install_mod_btn.setObjectName("ghost")
+            self.install_mod_btn.clicked.connect(self._install_mod)
+            self.open_plugins_btn = QPushButton("Open Plugins Folder")
+            self.open_plugins_btn.setObjectName("ghost")
+            self.open_plugins_btn.clicked.connect(self._open_plugins_folder)
+            self.refresh_mods_btn = QPushButton("Refresh")
+            self.refresh_mods_btn.setObjectName("ghost")
+            self.refresh_mods_btn.clicked.connect(self._refresh_mods)
+            mods_bar.addWidget(self.install_mod_btn)
+            mods_bar.addWidget(self.open_plugins_btn)
+            mods_bar.addWidget(self.refresh_mods_btn)
+            mods_bar.addStretch(1)
+            mv.addLayout(mods_bar)
+            self.mods_path_lbl = label("", "pagesub", True)
+            mv.addWidget(self.mods_path_lbl)
+            self.mods_list_box = QWidget()
+            self.mods_list_box.setObjectName("page")
+            self.mods_list_layout = QVBoxLayout(self.mods_list_box)
+            self.mods_list_layout.setContentsMargins(0, 4, 0, 0)
+            self.mods_list_layout.setSpacing(8)
+            mv.addWidget(self.mods_list_box)
+            mv.addStretch(1)
+            self.stack.addWidget(mods_area)
+
             footer = QFrame()
             footer.setObjectName("footer")
             footer_layout = QVBoxLayout(footer)
             footer_layout.setContentsMargins(24, 0, 20, 12)
             footer_layout.addWidget(self.progress)
             footer_row = QHBoxLayout()
-            footer_row.addWidget(self.status_lbl, 1)
-            footer_row.addWidget(self.play_btn)
+            footer_row.addWidget(self.status_lbl, 1, Qt.AlignBottom | Qt.AlignLeft)
+            play_col = QVBoxLayout()
+            play_col.setContentsMargins(0, 0, 0, 0)
+            play_col.setSpacing(6)
+            self.playtime_lbl = label("", "playtime")
+            self.playtime_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            play_col.addWidget(self.playtime_lbl)
+            play_col.addWidget(self.play_btn)
+            footer_row.addLayout(play_col)
             footer_layout.addLayout(footer_row)
             root.addWidget(footer)
 
@@ -2653,6 +3095,8 @@ def run_gui() -> int:
             self._sync_chips()
             self._sync_setup_state()
             self._refresh_save_summary()
+            self._refresh_mods()
+            self._update_playtime_label()
             self._sync_steam_btn()
             self._check_updates()
             self._external_running = False
@@ -2927,8 +3371,15 @@ def run_gui() -> int:
                 self._fg_modes = allowed_modes
             fg_mode = self.fg_cb.currentText().strip().lower()
             fg_on = fg_mode != "off"
-            effective_gen = ("dlss" if upscaler == "dlss" else "fsr") if fg_gen == "auto" else fg_gen
+            effective_gen = auto_frame_generator(self.gpu_arch, upscaler) if fg_gen == "auto" else fg_gen
             self.g_up.set_row_visible(self.scale_row, upscaler != "off")
+            dlss_like = upscaler in ("dlss", "d4r")
+            self.g_up.set_row_visible(self.dlss_preset_row, dlss_like)
+            self.g_up.set_row_visible(self.dlss_preset_info_row, dlss_like)
+            if dlss_like:
+                self.dlss_preset_info.setText(self._dlss_preset_text(upscaler))
+            if self.gpu_arch in D4R_ARCHES:
+                self.d4r_state_lbl.setText(self._d4r_state_text())
             self.g_up.set_row_visible(self.fsr4_model_row, upscaler == "fsr" and bool(self._fsr4_options))
             self.g_up.set_row_visible(self.mip_bias_row, upscaler != "off")
             self.g_up.set_row_visible(self.sharp_row, upscaler != "off")
@@ -2950,6 +3401,37 @@ def run_gui() -> int:
                     self.gamescope_args_row,
                     bool(self.gamescope_cb is not None and self.gamescope_cb.isChecked()),
                 )
+
+        def _larp_home(self) -> str:
+            edit = getattr(self, "home_edit", None)
+            return (edit.text().strip() if edit is not None else "") or self.cfg.larp_home
+
+        def _dlss_preset_text(self, upscaler: str) -> str:
+            chosen = str(self.dlss_preset_cb.currentData() or "M")
+            scale = self.scale_cb.currentText().strip()
+            preset = auto_dlss_preset(scale) if chosen == "auto" else chosen
+            lines = [f"{preset}: {DLSS_PRESET_ABOUT[preset]}"]
+            if chosen == "auto":
+                lines[0] = f"Auto picks {preset} for {scale.title()}. " + lines[0]
+            support = {f.split(":")[0]: (v, how) for f, v, how in d4r_support(self.gpu_arch)}
+            verdict, how = support.get(preset, ("no", ""))
+            if upscaler == "d4r" or self.gpu_arch == "nvidia":
+                lines.append({"yes": "Runs on this GPU. ", "slower": "Runs on this GPU, slower. ", "no": "Does not run on this GPU. "}[verdict] + how)
+            if upscaler == "d4r":
+                try:
+                    log = (d4r_dir(self._larp_home()) / "d4r" / "d4r_nvngx.log").read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    log = ""
+                last = d4r_last_run(log[-512 * 1024 :])
+                if last:
+                    ran, how_ran = last
+                    gen = dlss_preset_generation(ran)
+                    lines.append(f"Last game: D4R ran {ran}{f' ({gen})' if gen else ''} on {how_ran}.")
+            return "\n".join(lines)
+
+        def _d4r_state_text(self) -> str:
+            problems = d4r_install_state(d4r_dir(self._larp_home()), self.gpu_arch)
+            return "Installed and complete." if not problems else " ".join(problems)
 
         def _on_preset_changed(self, *_args: object) -> None:
             if not getattr(self, "_ready_for_autosave", False):
@@ -3067,6 +3549,7 @@ def run_gui() -> int:
         def _on_home_changed(self, _text: str) -> None:
             self._sync_setup_state()
             self._refresh_save_summary()
+            self._refresh_mods()
             if getattr(self, "_ready_for_autosave", False):
                 values = read_title_settings(self.home_edit.text().strip() or self.cfg.larp_home)
                 for key, control in self.rt_sliders.items():
@@ -3309,13 +3792,14 @@ def run_gui() -> int:
             self.cfg.hud_scale = self.hud_scale_cb.currentText().strip() or "100%"
             self.cfg.upscaler = str(self.up_cb.currentData() or "fsr").strip()
             self.cfg.upscaler_scale = self.scale_cb.currentText().strip()
+            self.cfg.dlss_preset = str(self.dlss_preset_cb.currentData() or default_dlss_preset(self.gpu_arch))
             self.cfg.fsr4_model = str(self.fsr4_model_cb.currentData() or "") if self._fsr4_options else ""
             self.cfg.mip_bias = str(self.mip_bias_cb.currentData() or "off")
             self.cfg.sharpening = str(self.sharp_cb.currentData() or "off")
             self.cfg.frame_gen = self.fg_cb.currentText().strip()
             gen_choice = str(self.fg_gen_cb.currentData() or "auto")
             if gen_choice == "auto":
-                self.cfg.frame_generator = "dlss" if self.cfg.upscaler == "dlss" else "fsr"
+                self.cfg.frame_generator = auto_frame_generator(self.gpu_arch, self.cfg.upscaler)
             else:
                 self.cfg.frame_generator = gen_choice
             self.cfg.fsr_fg_version = str(self.fsr_fg_ver_cb.currentData() or "")
@@ -3345,12 +3829,143 @@ def run_gui() -> int:
         def _is_running(self) -> bool:
             return (self.proc is not None and self.proc.state() != QProcess.NotRunning) or bool(running_larp_processes())
 
+        def _start_playtime_session(self) -> None:
+            if self._session_start is None:
+                self._session_start = time.monotonic()
+
+        def _flush_playtime(self) -> None:
+            if self._session_start is None:
+                return
+            delta = time.monotonic() - self._session_start
+            self._session_start = None
+            add_playtime_seconds(delta)
+            self._update_playtime_label()
+
+        def _update_playtime_label(self) -> None:
+            self.playtime_lbl.setText(format_playtime(load_playtime_seconds()))
+
+        def _plugins_dir(self) -> Path:
+            home = self.home_edit.text().strip() or self.cfg.larp_home
+            return plugins_dir(home)
+
+        def _refresh_mods(self) -> None:
+            self.mods_path_lbl.setText(f"Plugins folder: {self._plugins_dir()}")
+            while self.mods_list_layout.count():
+                item = self.mods_list_layout.takeAt(0)
+                w = item.widget()
+                if w is not None:
+                    w.deleteLater()
+            home = self.home_edit.text().strip() or self.cfg.larp_home
+            mods = list_plugin_mods(home)
+            if not mods:
+                self.mods_list_layout.addWidget(
+                    label("No mods installed yet. Use \"Install Mod (.zip / .dll)…\" to add one.", "pagesub", True)
+                )
+                return
+            rows = Rows()
+            for mod in mods:
+                self._add_mod_row(rows, mod)
+            self.mods_list_layout.addWidget(rows)
+
+        def _add_mod_row(self, rows: Rows, mod: dict) -> None:
+            state = "Active on next launch" if mod["enabled"] else "Disabled (.dll.disabled)"
+            note = f"{state}  •  {format_bytes(mod['size'])}"
+            wrap = QWidget()
+            h = QHBoxLayout(wrap)
+            h.setContentsMargins(0, 0, 0, 0)
+            h.setSpacing(8)
+            cb = QCheckBox("Enabled")
+            cb.setCursor(Qt.PointingHandCursor)
+            cb.setChecked(mod["enabled"])
+            cb.toggled.connect(lambda checked, m=mod: self._toggle_mod(m, checked))
+            remove_btn = QPushButton("Remove")
+            remove_btn.setObjectName("ghost")
+            remove_btn.setCursor(Qt.PointingHandCursor)
+            remove_btn.clicked.connect(lambda _c=False, m=mod: self._remove_mod(m))
+            h.addWidget(cb)
+            h.addWidget(remove_btn)
+            rows.add(mod["name"], note, wrap, note=note)
+
+        def _toggle_mod(self, mod: dict, checked: bool) -> None:
+            if self._is_running():
+                QMessageBox.warning(self, "Game Running", "Stop the game before enabling or disabling mods.")
+                self._refresh_mods()
+                return
+            try:
+                set_plugin_enabled(mod["path"], checked)
+            except Exception as exc:
+                QMessageBox.critical(self, "Mod Error", str(exc))
+            self._refresh_mods()
+
+        def _remove_mod(self, mod: dict) -> None:
+            if self._is_running():
+                QMessageBox.warning(self, "Game Running", "Stop the game before removing mods.")
+                return
+            reply = QMessageBox.question(
+                self,
+                "Remove Mod?",
+                f"Remove {mod['name']}?\n\nOnly the DLL file will be deleted (companion config folders are kept).",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            try:
+                mod["path"].unlink()
+            except OSError as exc:
+                QMessageBox.critical(self, "Remove Failed", str(exc))
+                return
+            self._refresh_mods()
+            self.status_lbl.setText(f"Removed {mod['name']}")
+
+        def _install_mod(self) -> None:
+            if self._is_running():
+                QMessageBox.warning(self, "Game Running", "Stop the game before installing mods.")
+                return
+            src, _ = QFileDialog.getOpenFileName(
+                self, "Install Mod", str(Path.home()), "Mods (*.zip *.dll);;All Files (*)"
+            )
+            if not src:
+                return
+            home = self.home_edit.text().strip() or self.cfg.larp_home
+            try:
+                count = install_plugin_archive_or_dll(Path(src), home)
+            except Exception as exc:
+                QMessageBox.critical(self, "Install Failed", str(exc))
+                return
+            self._refresh_mods()
+            self.status_lbl.setText(f"Installed {count} mod file(s)")
+            QMessageBox.information(
+                self,
+                "Mod Installed",
+                f"Installed {count} file(s) into:\n{self._plugins_dir()}",
+            )
+
+        def _open_plugins_folder(self) -> None:
+            target = self._plugins_dir()
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.critical(self, "Open Folder Failed", str(exc))
+                return
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(target))):
+                import subprocess
+
+                try:
+                    subprocess.Popen(["xdg-open", str(target)], start_new_session=True)
+                except OSError as exc:
+                    QMessageBox.critical(self, "Open Folder Failed", f"Could not open {target}:\n{exc}")
+
         def _sync_external_session(self) -> None:
             if self.proc is not None and self.proc.state() != QProcess.NotRunning or self._stopping:
                 return
             running = bool(running_larp_processes())
             if running == self._external_running:
                 return
+            if running:  # False -> True (e.g. launched via Steam shortcut)
+                self._start_playtime_session()
+            else:  # True -> False
+                self._flush_playtime()
             self._external_running = running
             self.play_btn.set_running(running)
             self.setup_btn.setEnabled(not running)
@@ -3403,12 +4018,51 @@ def run_gui() -> int:
             self.log_view.appendPlainText(f"Starting {script.name} {' '.join(args)}".strip())
             self.proc.start(str(script), args)
 
+        def _wants_d4r_setup(self) -> bool:
+            """D4R is chosen on a card it runs on, and its runtime is not (completely) installed."""
+            upscaler = str(self.up_cb.currentData() or "").strip().lower()
+            return (
+                self.gpu_arch in D4R_ARCHES
+                and upscaler == "d4r"
+                and d4r_needs_setup(d4r_dir(self._larp_home()))
+            )
+
+        def _show_live_output(self) -> None:
+            btn = self.nav_group.button(2)
+            if btn:
+                btn.setChecked(True)
+            self._switch_page(2)
+
+        def _announce_d4r_setup(self) -> None:
+            self._show_live_output()
+            self.log_view.appendPlainText(
+                "\n".join(
+                    [
+                        "──────────────────────────────────────────────",
+                        "Installing D4R (NVIDIA DLSS on your Radeon). This happens once:",
+                        "  1. download d4r (about 310 MB, SHA-256 checked)",
+                        "  2. unpack it",
+                        "  3. d4r's installer downloads NVIDIA's DLSS files and builds them for your GPU (several minutes)",
+                        "  4. apply larp's d4r settings",
+                        "The game starts by itself when it is done. Stop cancels it.",
+                        "──────────────────────────────────────────────",
+                    ]
+                )
+            )
+
         def _launch(self) -> None:
             ready, missing = check_setup(self.home_edit.text().strip() or self.cfg.larp_home)
-            if not ready:
+            d4r = self._wants_d4r_setup()
+            if not ready or d4r:
                 self._launch_after_setup = True
                 self.progress.setVisible(True)
-                self._start_script(LAUNCH_ROOT / "linux/setup.sh", [], f"Setting up ({', '.join(missing)})…")
+                if d4r:
+                    self._announce_d4r_setup()
+                    missing = [*missing, "D4R"]
+                    status = "Installing D4R (once, several minutes)…"
+                else:
+                    status = f"Setting up ({', '.join(missing)})…"
+                self._start_script(LAUNCH_ROOT / "linux/setup.sh", ["--d4r"] if d4r else [], status)
                 return
             self._launch_game()
 
@@ -3418,17 +4072,19 @@ def run_gui() -> int:
             if budget and budget != "auto" and budget.isdigit():
                 args.extend(["--", "--stream-budget", budget])
             self.progress.setVisible(False)
+            self._start_playtime_session()
             self._start_script(LAUNCH_ROOT / "linux/run.sh", args, "Game running")
 
         def _run_setup(self) -> None:
             self._launch_after_setup = False
             # Show setup messages and action steps as they arrive.
-            btn = self.nav_group.button(2)
-            if btn:
-                btn.setChecked(True)
-            self._switch_page(2)
+            self._show_live_output()
             self.progress.setVisible(True)
-            self._start_script(LAUNCH_ROOT / "linux/setup.sh", [], "Setting up…")
+            # With D4R chosen, Setup (re)installs it too.
+            d4r = self.gpu_arch in D4R_ARCHES and str(self.up_cb.currentData() or "") == "d4r"
+            if d4r:
+                self._announce_d4r_setup()
+            self._start_script(LAUNCH_ROOT / "linux/setup.sh", ["--d4r"] if d4r else [], "Setting up…")
 
         def _stop(self) -> None:
             self._launch_after_setup = False
@@ -3458,6 +4114,7 @@ def run_gui() -> int:
             signal_process_tree(self._stop_tree, signal.SIGKILL)
             self._stop_tree = []
             self._stopping = False
+            self._flush_playtime()
             if self._stopped_exit_code is not None:
                 code, self._stopped_exit_code = self._stopped_exit_code, None
                 self._on_finished(code)
@@ -3476,12 +4133,17 @@ def run_gui() -> int:
             if not lines:
                 return
             self.log_view.appendPlainText("\n".join(lines))
+            for line in lines:
+                status = d4r_setup_status(line)
+                if status:
+                    self.status_lbl.setText(status)
             if self.stack.currentIndex() != 2:
                 self.nav_group.button(2).setText("LIVE OUTPUT •")
 
         def _on_finished(self, code: int) -> None:
             self._on_output()
             self._append_output(self.log_filter.flush())
+            self._flush_playtime()
             if self._stopping:
                 self._stopped_exit_code = code
                 return
@@ -3506,6 +4168,7 @@ def run_gui() -> int:
             self.setup_btn.setEnabled(True)
             self.repair_btn.setEnabled(True)
             self._sync_setup_state()
+            self._sync_contextual_visibility()
             self._refresh_save_summary()
             if code != 0:
                 self.status_lbl.setText(f"Exited with code {code} — see Live Output for details")

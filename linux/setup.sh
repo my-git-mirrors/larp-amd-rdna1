@@ -13,6 +13,7 @@ CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
 SKIP_FSR=0
+SETUP_D4R=0
 DLSS_SOURCE_ARG=""
 
 usage() {
@@ -28,6 +29,8 @@ Options:
   --skip-d3dcompiler   Skip downloading native d3dcompiler_47.dll
   --force-d3dcompiler  Re-download native d3dcompiler_47.dll even if present
   --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
+  --d4r                AMD RDNA3/RDNA4: fetch d4r (DLSS on Radeon, GPL) and run its installer, which
+                       downloads NVIDIA's DLSS files from NVIDIA and builds its kernels on this machine
   -h, --help           Show this help message
 EOF
 }
@@ -57,6 +60,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-fsr)
       SKIP_FSR=1
+      shift
+      ;;
+    --d4r)
+      SETUP_D4R=1
       shift
       ;;
     -h|--help)
@@ -100,6 +107,13 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
   else
     printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
+  fi
+  if [[ "$GPU_VENDOR" == "amd" ]]; then
+    if larp_d4r_ready "$LARP_LINUX_D4R_DIR" 2>/dev/null; then
+      printf '  d4r:         ready (%s)\n' "$LARP_LINUX_D4R_DIR"
+    else
+      printf '  d4r:         not set up (setup --d4r)\n'
+    fi
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -284,6 +298,100 @@ for entry in "${XESS_DLLS[@]}"; do
 done
 if [[ "$xess_ok" -eq 1 ]]; then
   printf 'Intel XeLL/XeFG DLLs ready in %s.\n' "$LARP_LINUX_XESS_DIR"
+fi
+
+# D4R (opt-in, --d4r): d4r's Linux nightly, fetched from countervolts/d4r-nightly
+# with SHA-256 verification and installed outside the repository by its own
+# install.sh. Nothing of NVIDIA's is fetched here: d4r's installer downloads
+# NVIDIA's DLLs itself and builds the kernel cache from them on this machine.
+D4R_ZIP_URL='https://github.com/countervolts/d4r-nightly/releases/download/linux.11.30/d4r-nightly.20261130.zip'
+D4R_ZIP_SHA256='5cf2b5a00e276122f88b5dfc725932b82edf1516039ed1318fc6376a539ad5bb'
+# Patched vkd3d-proton v3.2 (16ff748 + d4r Linux patches) d3d12.dll & d3d12core.dll:
+# d4r-nightly 2026-11-30 bundles an older Nov 28 d3d12core.dll whose dxil-spirv
+# terminates on newer shaders/replace compute shaders.
+D4R_VKD3D_ZIP_URL="${D4R_VKD3D_ZIP_URL:-https://pub-e53b1afebf6c46948f7435d80969812f.r2.dev/releases/3.0.0/d4r-vkd3d-v3.2.zip}"
+D4R_VKD3D_ZIP_SHA256="${D4R_VKD3D_ZIP_SHA256:-7f48666f970171450e3d34d7bbcbce0f6e30a0917dcb99c08369b80f25dd06b0}"
+# Steps are printed as "==> D4R [n/4] ..." lines: the launcher shows them as
+# its status while the setup runs.
+d4r_step() { printf '==> D4R [%s/4] %s\n' "$1" "$2"; }
+if [[ "$SETUP_D4R" -eq 1 ]]; then
+  if [[ "$GPU_VENDOR" != "amd" ]]; then
+    printf 'warning: --d4r is for AMD Radeon cards; this one is %s. D4R not set up.\n' "$GPU_VENDOR" >&2
+  elif ! command -v unzip >/dev/null 2>&1; then
+    printf 'warning: --d4r needs unzip. D4R not set up.\n' >&2
+  else
+    d4r_zip="$LARP_LINUX_CACHE/d4r-nightly.20261130.zip"
+    mkdir -p "$LARP_LINUX_CACHE" "$LARP_LINUX_D4R_DIR"
+    if ! printf '%s  %s\n' "$D4R_ZIP_SHA256" "$d4r_zip" | sha256sum -c --status 2>/dev/null; then
+      d4r_step 1 'Downloading d4r (nightly 2026-11-30, about 310 MB)...'
+      curl -fL --retry 3 --no-progress-meter "$D4R_ZIP_URL" -o "$d4r_zip.part" &
+      d4r_curl=$!
+      # A line every few seconds, since curl's own meter never ends a line.
+      while kill -0 "$d4r_curl" 2>/dev/null; do
+        sleep 3
+        if [[ -f "$d4r_zip.part" ]]; then
+          printf '    downloaded %s MB of about 310 MB\n' "$(( $(stat -c %s "$d4r_zip.part") / 1048576 ))"
+        fi
+      done
+      if ! wait "$d4r_curl" \
+          || ! printf '%s  %s\n' "$D4R_ZIP_SHA256" "$d4r_zip.part" | sha256sum -c --status; then
+        rm -f "$d4r_zip.part"
+        printf '==> D4R failed: could not download d4r (or its SHA-256 differs). Check the connection and press Play again.\n' >&2
+        exit 1
+      fi
+      mv "$d4r_zip.part" "$d4r_zip"
+    else
+      d4r_step 1 'd4r already downloaded (SHA-256 checked).'
+    fi
+    d4r_step 2 "Unpacking d4r into $LARP_LINUX_D4R_DIR..."
+    if [[ ! -f "$LARP_LINUX_D4R_DIR/install.sh" ]]; then
+      unzip -q -o "$d4r_zip" -d "$LARP_LINUX_D4R_DIR"
+    fi
+    d4r_step 3 "Running d4r's installer: it downloads NVIDIA's DLSS files, translates them for your GPU and builds its models. This takes several minutes, once."
+    d4r_install_ok=1
+    (cd "$LARP_LINUX_D4R_DIR" && bash install.sh --yes) || d4r_install_ok=0
+    d4r_step 4 "Applying larp's d4r settings and updated vkd3d-proton v3.2..."
+    d4r_vkd3d_zip="$LARP_LINUX_CACHE/d4r-vkd3d-v3.2.zip"
+    if ! printf '%s  %s\n' "$D4R_VKD3D_ZIP_SHA256" "$d4r_vkd3d_zip" | sha256sum -c --status 2>/dev/null; then
+      if curl -fL --retry 3 --no-progress-meter "$D4R_VKD3D_ZIP_URL" -o "$d4r_vkd3d_zip.part" \
+          && printf '%s  %s\n' "$D4R_VKD3D_ZIP_SHA256" "$d4r_vkd3d_zip.part" | sha256sum -c --status; then
+        mv "$d4r_vkd3d_zip.part" "$d4r_vkd3d_zip"
+      else
+        rm -f "$d4r_vkd3d_zip.part"
+        printf 'warning: could not fetch d4r-vkd3d-v3.2.zip from %s; keeping d4r stock d3d12core.dll\n' "$D4R_VKD3D_ZIP_URL" >&2
+      fi
+    fi
+    if printf '%s  %s\n' "$D4R_VKD3D_ZIP_SHA256" "$d4r_vkd3d_zip" | sha256sum -c --status 2>/dev/null; then
+      unzip -q -o "$d4r_vkd3d_zip" d3d12.dll d3d12core.dll -d "$LARP_LINUX_D4R_DIR"
+    fi
+    # The preset larp asks for (its DLSS preset setting; larp also sets
+    # D4R_DLSS_PRESET), not the nightly's Model = K, which pins DLSS 4 on
+    # every card. On RX 9000 NVIDIA's network on d4r's native kernels with
+    # its FP8 WMMA beats d4r's Vulkan engine; on RX 7000 the engine (auto)
+    # is the fast path for K and M and L run on the native kernels with
+    # 16-bit math; on RX 6000 (no matrix units) the engine is the only fast
+    # path, as d4r.ini describes.
+    d4r_ini="$LARP_LINUX_D4R_DIR/d4r/d4r.ini"
+    if [[ -f "$d4r_ini" ]]; then
+      larp_ini_set "$d4r_ini" DLSS Model game
+      if larp_has_rdna4; then
+        larp_ini_set "$d4r_ini" Engine Enabled false
+      else
+        larp_ini_set "$d4r_ini" Engine Enabled auto
+      fi
+      larp_ini_set "$d4r_ini" Kernels NativeKernels on
+      larp_ini_set "$d4r_ini" Kernels NativeFp8 on
+      larp_ini_set "$d4r_ini" Kernels Fp8Wmma true
+    fi
+    if ! larp_d4r_ready "$LARP_LINUX_D4R_DIR"; then
+      printf '==> D4R failed: d4r'"'"'s installer did not finish; see its output above.\n' >&2
+      exit 1
+    elif [[ "$d4r_install_ok" -eq 0 ]]; then
+      printf '==> D4R ready, with a warning: part of d4r'"'"'s installer failed (see above); D4R runs, possibly slower.\n'
+    else
+      printf '==> D4R ready in %s.\n' "$LARP_LINUX_D4R_DIR"
+    fi
+  fi
 fi
 
 printf 'Setup complete.\n'

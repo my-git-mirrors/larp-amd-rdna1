@@ -55,6 +55,13 @@ struct UpscaleVersion {
     version: u32,
 }
 
+/// `ffxOverrideVersion` (`ffx_api.h`): pins the upscaler to one version id of [`ffx::versions`].
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
 /// `ffxApiMessage`.
 type Message = unsafe extern "C" fn(kind: u32, text: *const u16);
 
@@ -123,12 +130,58 @@ fn without_auto_exposure() -> bool {
     })
 }
 
+fn sanitize_pre_exposure(raw: f32, override_val: Option<f32>) -> f32 {
+    if let Some(v) = override_val {
+        v
+    } else if raw.is_finite() && raw > 0.0 {
+        raw
+    } else {
+        1.0
+    }
+}
+
 fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
     value?
         .trim()
         .parse::<f32>()
         .ok()
         .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+fn requested_version(fsr_version: Option<&str>, fsr4_model: Option<&str>) -> Option<String> {
+    if let Some(v) = fsr_version.map(str::trim).filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("default")) {
+        return Some(v.to_owned());
+    }
+    if fsr4_model.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "none" | "3.1")) {
+        return Some("3.1".to_owned());
+    }
+    None
+}
+
+fn pinned_version(library: ffx::Library) -> Option<(u64, String)> {
+    if library != ffx::Library::Amd {
+        return None;
+    }
+    static PINNED: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    PINNED
+        .get_or_init(|| {
+            let asked = requested_version(
+                std::env::var("LARP_FSR_VERSION").ok().as_deref(),
+                std::env::var("LARP_FSR4_MODEL").ok().as_deref(),
+            )?;
+            let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
+            match &found {
+                Some((_, name)) => tracing::info!(asked, version = %name, "FSR upscaler: version pinned via ffxOverrideVersion"),
+                None => tracing::warn!(
+                    asked,
+                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+                    "FSR upscaler: requested version not offered by runtime; using default"
+                ),
+            }
+            found
+        })
+        .clone()
 }
 
 fn pre_exposure_override() -> Option<f32> {
@@ -275,10 +328,22 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
+    let pinned = pinned_version(library);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
-        backend.header.next = &mut version_desc.header;
+    let mut override_desc = OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        id: pinned.as_ref().map_or(0, |(id, _)| *id),
+    };
+    let mut tail: *mut Header = std::ptr::null_mut();
+    if pinned.is_some() {
+        override_desc.header.next = tail;
+        tail = &mut override_desc.header;
     }
+    if version.is_some() {
+        version_desc.header.next = tail;
+        tail = &mut version_desc.header;
+    }
+    backend.header.next = tail;
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
         flags: if library == ffx::Library::Amd && without_auto_exposure() {
@@ -445,11 +510,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
-            if runtime.library == ffx::Library::Amd {
-                if let Some(pre_exposure) = pre_exposure_override() {
-                    d.pre_exposure = pre_exposure;
-                }
-            }
+            d.pre_exposure = sanitize_pre_exposure(
+                d.pre_exposure,
+                (runtime.library == ffx::Library::Amd)
+                    .then(pre_exposure_override)
+                    .flatten(),
+            );
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -527,7 +593,30 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{parse_pre_exposure, parse_without_auto_exposure, requested_version, sanitize_pre_exposure};
+
+    #[test]
+    fn requested_version_pins_3_1_when_fsr4_model_is_off() {
+        assert_eq!(requested_version(None, None), None);
+        assert_eq!(requested_version(None, Some("fp8")), None);
+        assert_eq!(requested_version(None, Some("int8")), None);
+        assert_eq!(requested_version(None, Some("off")).as_deref(), Some("3.1"));
+        assert_eq!(requested_version(None, Some("3.1")).as_deref(), Some("3.1"));
+        assert_eq!(requested_version(None, Some(" NONE ")).as_deref(), Some("3.1"));
+        assert_eq!(requested_version(Some("3.1.5"), Some("fp8")).as_deref(), Some("3.1.5"));
+        assert_eq!(requested_version(Some("default"), Some("off")).as_deref(), Some("3.1"));
+    }
+
+    #[test]
+    fn pre_exposure_sanitizes_invalid_values_and_honors_override() {
+        assert_eq!(sanitize_pre_exposure(0.0, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(-0.5, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY, None), 1.0);
+        assert_eq!(sanitize_pre_exposure(0.25, None), 0.25);
+        assert_eq!(sanitize_pre_exposure(0.0, Some(0.5)), 0.5);
+        assert_eq!(sanitize_pre_exposure(0.25, Some(0.5)), 0.5);
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

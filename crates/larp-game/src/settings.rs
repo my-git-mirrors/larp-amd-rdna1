@@ -36,6 +36,9 @@ pub enum Target {
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
+    /// The DLSS preset (`larp_gpu::dlss::ask_preset`): NGX's number, 0 the
+    /// layer's pick by the render scale.
+    DlssPreset,
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -95,6 +98,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("quality"),
+            Target::DlssPreset => Some("M"),
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
@@ -122,6 +126,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssPreset
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -390,9 +395,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH) or D4R (NVIDIA's DLSS on AMD Radeon cards: d4r's runtime in its folder d4r beside larp.exe), in place of the title's own, which renders at two thirds of the output size (off).",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("d4r", 4.0)],
         when: When::Reset,
         env: Some("LARP_UPSCALER"),
     },
@@ -412,6 +417,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "NVIDIA's model under DLSS and D4R. K: DLSS 4, NVIDIA's pick for DLAA, quality and balanced. M: DLSS 4.5, its pick for performance, sharper in motion, costs more. L: DLSS 4.5, its pick for ultra performance and 4K output, costs the most. E: DLSS 3 (CNN), the lightest, d4r's pick for RX 6000. Auto: NVIDIA's pick for the upscaler mode. D4R on RX 7000 (no FP8) runs M and L slower than RX 9000; on RX 6000 d4r runs M only in performance mode and L never (K instead). The line below says what runs.",
+        target: Target::DlssPreset,
+        choices: &[c("auto", 0.0), c("K", 11.0), c("M", 13.0), c("L", 12.0), c("E", 5.0)],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
     },
     Setting {
         key: "upscaler_sharpening",

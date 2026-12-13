@@ -296,6 +296,7 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::jobpool::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -326,6 +327,10 @@ pub fn run(
             larp_recomp::mem::Callbacks::default(),
         )
     };
+    // Automatic plugin DLLs from `<LARP_HOME>/plugins` (`plugins/` beside
+    // larp.exe on native Windows): loaded after the title image is mapped and
+    // every built-in patch is applied, before the title runs.
+    load_plugins();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -350,6 +355,115 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Loads every `*.dll` in the plugins folder after the title image is mapped
+/// and the built-in patches are applied. The folder is `<LARP_HOME>/plugins`
+/// (the Runtime Home), created if missing, and its files are loaded by file
+/// name, so the order is deterministic.
+fn load_plugins() {
+    let home = std::env::var_os("LARP_HOME");
+    let data_dir = std::env::var_os("LARP_DATA_DIR");
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let dir = plugins_dir(home.as_deref(), data_dir.as_deref(), &exe_dir);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(path = %dir.display(), %error, "plugins: cannot create the plugins folder");
+        return;
+    }
+    let mut files: Vec<std::path::PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+            })
+            .collect(),
+        Err(error) => {
+            tracing::warn!(path = %dir.display(), %error, "plugins: cannot list the plugins folder");
+            return;
+        }
+    };
+    // Deterministic by file name, so a plugin's dependencies load in a fixed
+    // order run over run.
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for file in files {
+        load_plugin_dll(&file);
+    }
+}
+
+/// The plugins folder, in order:
+/// 1. `<LARP_HOME>/plugins` when the Runtime Home is set;
+/// 2. else `<LARP_DATA_DIR>'s parent>/plugins` when `LARP_DATA_DIR` is set
+///    (it is laid out as `<home>/data`, so its parent is the home — this
+///    covers `linux/run.sh` run directly, which sets `LARP_DATA_DIR` but not
+///    `LARP_HOME`);
+/// 3. else `plugins/` beside `larp.exe` (native Windows).
+/// A Linux path is mapped to a Wine `Z:\...` path.
+fn plugins_dir(
+    home: Option<&std::ffi::OsStr>,
+    data_dir: Option<&std::ffi::OsStr>,
+    exe_dir: &Path,
+) -> std::path::PathBuf {
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return wine_path(&std::path::PathBuf::from(home).join("plugins"));
+    }
+    if let Some(data) = data_dir.filter(|v| !v.is_empty()) {
+        if let Some(parent) = Path::new(data)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return wine_path(&parent.join("plugins"));
+        }
+    }
+    exe_dir.join("plugins")
+}
+
+/// A Linux path (`/home/...`) as Wine's `Z:\...`; a Windows path is left as
+/// it is.
+fn wine_path(path: &Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if text.starts_with('/') {
+        std::path::PathBuf::from(format!("Z:{}", text.replace('/', "\\")))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Loads one plugin DLL with `LoadLibraryW`, saying what loaded and what did
+/// not.
+#[cfg(windows)]
+fn load_plugin_dll(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: NUL-terminated UTF-16 path passed to LoadLibraryW.
+    let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if handle.is_null() {
+        // SAFETY: LoadLibraryW returned null, so GetLastError is meaningful.
+        let error = unsafe { GetLastError() };
+        tracing::warn!(path = %path.display(), error, "plugin failed to load");
+    } else {
+        tracing::info!(path = %path.display(), "plugin loaded");
+    }
+}
+
+/// Plugin loading is Windows-only; nothing to do elsewhere (tests, for
+/// example).
+#[cfg(not(windows))]
+fn load_plugin_dll(path: &Path) {
+    tracing::debug!(path = %path.display(), "plugins: LoadLibraryW is Windows-only; not loaded");
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
@@ -475,10 +589,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 }
 
 /// Unless `LARP_UPSCALER=off` (or `0`): the title's FidelityFX upscaler is answered
-/// by DLSS, FSR or DittoSR (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
+/// by DLSS, FSR, DittoSR or D4R (`larp_gpu::dlss`, `larp_gpu::fsr`): the four
 /// FidelityFX imports go to the layer and the title's upscaler pick is
 /// detoured to the FidelityFX path. Everything is checked first (the build's
-/// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
+/// hooks, the imports, NGX, AMD's runtime, DittoSR's and d4r's on the host device);
 /// each one missing is said, and with none the title is left as it is.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
@@ -519,6 +633,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         (dlss::DLSS, "DLSS", dlss::prepare()),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
+        // In order, last: d4r's shim is an NGX core of its own, on AMD cards
+        // only, not tried where NVIDIA's is ready, and its NVIDIA identity
+        // for NGX (d4r_boot.dll) must come after AMD's runtimes are made.
+        (dlss::D4R, "D4R", dlss::prepare_d4r()),
     ] {
         match prepared {
             Ok(line) => {
@@ -532,7 +650,7 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("neither DLSS, D4R, FSR nor DittoSR is there");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
@@ -1181,5 +1299,84 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod plugins_dir_tests {
+    use super::{plugins_dir, wine_path};
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_linux_home_is_mapped_to_its_wine_plugins_folder() {
+        assert_eq!(
+            plugins_dir(
+                Some(OsStr::new("/home/user/.local/share/larp")),
+                None,
+                Path::new(r"C:\larp\bin")
+            ),
+            PathBuf::from(r"Z:\home\user\.local\share\larp\plugins")
+        );
+    }
+
+    #[test]
+    fn the_data_dir_parent_is_the_runtime_home_when_home_is_unset() {
+        assert_eq!(
+            plugins_dir(
+                None,
+                Some(OsStr::new("/home/user/larp/data")),
+                Path::new(r"C:\larp\bin")
+            ),
+            PathBuf::from(r"Z:\home\user\larp\plugins")
+        );
+    }
+
+    #[test]
+    fn home_takes_precedence_over_the_data_dir() {
+        assert_eq!(
+            plugins_dir(
+                Some(OsStr::new("/home/user/.local/share/larp")),
+                Some(OsStr::new("/other/data")),
+                Path::new(r"C:\larp\bin")
+            ),
+            PathBuf::from(r"Z:\home\user\.local\share\larp\plugins")
+        );
+    }
+
+    #[test]
+    fn without_a_home_plugins_sit_beside_larp_exe() {
+        let exe_dir = Path::new(r"C:\larp\bin");
+        assert_eq!(plugins_dir(None, None, exe_dir), exe_dir.join("plugins"));
+    }
+
+    #[test]
+    fn an_empty_home_is_as_unset() {
+        let exe_dir = Path::new(r"C:\larp\bin");
+        assert_eq!(
+            plugins_dir(Some(OsStr::new("")), None, exe_dir),
+            exe_dir.join("plugins")
+        );
+    }
+
+    #[test]
+    fn a_linux_path_is_mapped_to_z_drive() {
+        assert_eq!(
+            wine_path(Path::new("/tmp/larp")),
+            PathBuf::from(r"Z:\tmp\larp")
+        );
+        assert_eq!(
+            wine_path(Path::new("/home/user/.local/share/larp/plugins")),
+            PathBuf::from(r"Z:\home\user\.local\share\larp\plugins")
+        );
+    }
+
+    #[test]
+    fn a_windows_path_is_left_as_it_is() {
+        assert_eq!(wine_path(Path::new(r"C:\larp")), PathBuf::from(r"C:\larp"));
+        assert_eq!(
+            wine_path(Path::new(r"Z:\home\user\larp")),
+            PathBuf::from(r"Z:\home\user\larp")
+        );
     }
 }

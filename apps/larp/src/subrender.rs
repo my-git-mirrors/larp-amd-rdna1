@@ -103,6 +103,46 @@ impl Live {
     }
 }
 
+const SUBRENDER_TLS_CAP: usize = 16_384;
+
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = self.0.wrapping_mul(0x517cc1b727220a95) ^ (i as u64);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Clone, Default)]
+struct FastBuildHasher;
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0)
+    }
+}
+
+type FastMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
@@ -113,11 +153,26 @@ static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    thread_local! {
+        static TRACK_TLS: std::cell::RefCell<FastMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>> =
+            std::cell::RefCell::new(FastMap::with_hasher(FastBuildHasher));
+    }
+    if let Some(cells) = TRACK_TLS.with(|c| c.borrow().get(&entry).copied()) {
         return &cells[at];
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let cells = if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        cells
+    } else {
+        let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+        *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])))
+    };
+    TRACK_TLS.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= SUBRENDER_TLS_CAP {
+            m.clear();
+        }
+        m.insert(entry, cells);
+    });
     &cells[at]
 }
 
@@ -147,11 +202,27 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    thread_local! {
+        static SHADOW_VIEWS_TLS: std::cell::RefCell<FastMap<(usize, usize, usize), usize>> =
+            std::cell::RefCell::new(FastMap::with_hasher(FastBuildHasher));
+    }
+    let view = if let Some(v) = SHADOW_VIEWS_TLS.with(|c| c.borrow().get(&key).copied()) {
+        v
+    } else {
+        let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let v = known.unwrap_or_else(|| {
+            let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        SHADOW_VIEWS_TLS.with(|c| {
+            let mut m = c.borrow_mut();
+            if m.len() >= SUBRENDER_TLS_CAP {
+                m.clear();
+            }
+            m.insert(key, v);
+        });
+        v
+    };
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);

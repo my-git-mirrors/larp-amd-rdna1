@@ -273,20 +273,59 @@ pub(crate) fn ask_ahead_done() {
 /// ([`wrote`]) or end the asking ([`ask_once_end`]).
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     let _zone = larp_tracy::zone!("write watch: one asking");
-    ask_once_end();
-    ask_ahead(ranges);
+    let mut pieces: Vec<(usize, usize)> = if ranges.len() >= 2 {
+        let g = guards();
+        let mut p: Vec<(usize, usize)> = ranges
+            .iter()
+            .filter(|&&(_, len)| len > 0)
+            .filter_map(|&(at, len)| {
+                let first = at & !(PAGE - 1);
+                let last = at.saturating_add(len - 1) & !(PAGE - 1);
+                if known_view(&g, first) {
+                    crate::vmcalls::spared();
+                    return None;
+                }
+                Some((first, last))
+            })
+            .collect();
+        p.sort_unstable();
+        p
+    } else {
+        Vec::new()
+    };
+
+    // Acquire `journal_write()` once for the entire submission-boundary reset,
+    // coalesced multi-range `ask_run` pass, and uncovered single-range pass.
     let mut j = journal_write();
     let j = &mut *j;
-    if j.ahead.is_empty() {
-        // `ask_ahead` asked nothing (fewer than two ranges).
-        j.asked += 1;
-        j.ahead_asked = j.asked;
+    j.kept = false;
+    KEPT.store(false, Ordering::Release);
+    j.asked += 1;
+    j.ahead_asked = j.asked;
+    j.ahead.clear();
+
+    if pieces.len() >= 2 {
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            ask_run(j, &pieces[i..k]);
+            i = k;
+        }
+        #[cfg(feature = "diagnostics")]
+        calls::covering(&j.ahead, ranges);
+        normalize_ahead(&mut j.ahead);
     }
-    // `ask_ahead` leaves a range that lies alone to `writes`, which asks
-    // once per flush: with one asking for the submission that was every
-    // such range asked again at each of its 70 flushes (one run: 2,300
-    // askings a frame with the switch on, as without it). They are asked
-    // here, once; what is not write-watched stays with `writes`.
+    pieces.clear();
+
     let mut ahead = std::mem::take(&mut j.ahead);
     let added = ask_once_uncovered(
         &mut ahead,

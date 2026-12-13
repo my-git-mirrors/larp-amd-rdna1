@@ -290,22 +290,24 @@ impl Look {
     }
 }
 
-const BACKGROUND: [u8; 3] = [16, 18, 24];
-const BORDER: [u8; 3] = [58, 74, 102];
-const TITLE_BAND: [u8; 3] = [26, 32, 46];
-const SELECTED_BAND: [u8; 3] = [36, 54, 86];
-const RULE: [u8; 3] = [46, 54, 70];
-const MARK: [u8; 3] = [238, 241, 246];
+const BACKGROUND: [u8; 3] = [20, 14, 30];
+const BORDER: [u8; 3] = [138, 92, 206];
+const TITLE_BAND: [u8; 3] = [38, 24, 60];
+const SELECTED_BAND: [u8; 3] = [70, 44, 114];
+const RULE: [u8; 3] = [74, 52, 112];
+const GRAPH_BG: [u8; 3] = [14, 10, 22];
+const GRAPH_GRID: [u8; 3] = [44, 30, 68];
+const MARK: [u8; 3] = [246, 238, 255];
 
 fn tone(tone: Tone) -> [u8; 3] {
     match tone {
-        Tone::Heading => [238, 241, 246],
-        Tone::Text => [214, 220, 230],
-        Tone::Dim => [128, 138, 152],
-        Tone::Value => [146, 210, 255],
-        Tone::Fixed => [228, 182, 100],
-        Tone::Now => [132, 204, 148],
-        Tone::Later => [212, 170, 112],
+        Tone::Heading => [246, 238, 255],
+        Tone::Text => [228, 218, 244],
+        Tone::Dim => [160, 140, 188],
+        Tone::Value => [204, 162, 255],
+        Tone::Fixed => [248, 174, 102],
+        Tone::Now => [154, 224, 174],
+        Tone::Later => [230, 176, 118],
         Tone::Rgb(colour) => colour,
     }
 }
@@ -395,17 +397,43 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 fill(px(look.margin), line, width - px(look.margin), line + one, RULE);
             }
             Band::Bars(bars) => {
-                // A baseline, and the bars standing on it in slots of three
-                // (two of bar, one of gap) before scaling.
+                // MangoHud-style continuous frametime line graph: dark inset ground,
+                // faint midpoint guide, baseline, and a 2px-thick connected polyline.
                 let (left, right) = (look.margin, w - look.margin);
-                let base = y + rh - 1;
-                fill(px(left), px(base), px(right), y1, RULE);
+                let (gx0, gx1) = (px(left), px(right));
+                let base_y = px(y + rh - 1).min(height.saturating_sub(1));
+                let top_y = px(y + 1).min(base_y);
+                let mid_y = (top_y + base_y) / 2;
+                let line_w = px(2).max(1);
+                fill(gx0, y0, gx1, y1, GRAPH_BG);
+                fill(gx0, mid_y, gx1, (mid_y + one).min(y1), GRAPH_GRID);
+                fill(gx0, base_y, gx1, y1, RULE);
                 let shown = bars.len().min(((right - left) / 3) as usize);
-                let mut x = right - shown as u32 * 3;
-                for &(tall, tone_of) in &bars[bars.len() - shown..] {
-                    let bar = (u32::from(tall) * (rh - 2) / 255).max(u32::from(tall > 0));
-                    fill(px(x), px(base - bar), px(x + 2), px(base), tone(tone_of));
-                    x += 3;
+                if shown > 0 {
+                    let span_h = base_y.saturating_sub(top_y).saturating_sub(line_w);
+                    let mut x = right - shown as u32 * 3;
+                    let mut prev: Option<(i32, i32)> = None;
+                    for &(tall, tone_of) in &bars[bars.len() - shown..] {
+                        let cx = px(x + 1).min(gx1.saturating_sub(1)) as i32;
+                        let cy = base_y.saturating_sub(line_w).saturating_sub(u32::from(tall) * span_h / 255) as i32;
+                        let col = tone(tone_of);
+                        if let Some((px0, py0)) = prev {
+                            let dx = (cx - px0).abs();
+                            let dy = (cy - py0).abs();
+                            let steps = dx.max(dy).max(1);
+                            for s in 0..=steps {
+                                let ix = (px0 + (cx - px0) * s / steps).clamp(gx0 as i32, gx1.saturating_sub(1) as i32) as u32;
+                                let iy = (py0 + (cy - py0) * s / steps).clamp(top_y as i32, base_y.saturating_sub(1) as i32) as u32;
+                                fill(ix, iy, (ix + line_w).min(gx1), (iy + line_w).min(base_y), col);
+                            }
+                        } else {
+                            let ux = cx as u32;
+                            let uy = cy as u32;
+                            fill(ux, uy, (ux + line_w).min(gx1), (uy + line_w).min(base_y), col);
+                        }
+                        prev = Some((cx, cy));
+                        x += 3;
+                    }
                 }
                 y += rh;
                 continue;

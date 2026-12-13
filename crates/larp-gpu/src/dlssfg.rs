@@ -351,6 +351,40 @@ fn fsr_version() -> String {
     })
 }
 
+/// Short FSR frame generation version string for the perf overlay (e.g. `"4.0.2"`).
+pub(crate) fn fsr_version_short() -> Option<String> {
+    held(&FSR_RUNS)
+        .clone()
+        .or_else(|| FSR_VERSIONS.get().and_then(|v| v.first()).cloned())
+}
+
+/// Reads the `major.minor.build` file version of a loaded DLL in this process (or in the DLSS model
+/// folder if not loaded by that name yet). Used once and cached by the perf overlay.
+pub(crate) fn dll_version_short(dll: &str) -> Option<String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let name: Vec<u16> = dll.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 module name.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    let ver = if !module.is_null() {
+        let mut path = [0u16; 1024];
+        // SAFETY: valid module handle and buffer length.
+        let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        path.get(..length)
+            .filter(|p| !p.is_empty() && p.len() < 1024)
+            .and_then(|p| std::fs::read(std::ffi::OsString::from_wide(p)).ok())
+            .and_then(|bytes| file_version(&bytes))
+    } else {
+        None
+    }
+    .or_else(|| {
+        let folder = crate::dlss::model_folder()?;
+        let bytes = std::fs::read(std::path::Path::new(&folder).join(dll)).ok()?;
+        file_version(&bytes)
+    })?;
+    Some(format!("{}.{}.{}", ver[0], ver[1], ver[2]))
+}
+
 /// What was asked for.
 fn asked() -> u32 {
     ASKED.load(Relaxed)
@@ -971,7 +1005,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
-    let key = title_list as usize;
+    let key = crate::list::submitted_as(title_list) as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
     pending.retain(|(k, _)| *k != key);

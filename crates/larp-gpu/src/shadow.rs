@@ -450,7 +450,20 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Fast lock-free flag set whenever any card shadow marks a dirty range.
+/// Avoids locking `CARDED` and every per-shadow `dirty`/`sent` mutex on
+/// submissions where no card shadow changed (#5646).
+static CARD_DIRTY_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Lock-free check whether any card shadow has dirty ranges waiting for [`card_dirty`].
+pub(crate) fn has_card_dirty() -> bool {
+    CARD_DIRTY_ANY.load(Ordering::Acquire)
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    if !CARD_DIRTY_ANY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -3347,6 +3360,7 @@ impl Shadow {
             Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
             _ => dirty.push((from, to)),
         }
+        CARD_DIRTY_ANY.store(true, Ordering::Release);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the

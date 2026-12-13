@@ -1,8 +1,12 @@
 # Changelog
 
-Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off-freaky`), built on [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`2.1.1`, commit `1d40a7e`) / `larpcity/larp v1.3.0` (`c9aa30a`) with the 4-pillar AMD RDNA 1 no-RT compatibility layer and `MrEikka/jaxe` GPL-3.0-or-later VRAM/RAM ports.
+Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off-freaky`), built on [freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp) (`3.0.6`, commit `31b1f12`) / `larpcity/larp v1.3.0` with the 4-pillar AMD RDNA 1 no-RT compatibility layer and `MrEikka/jaxe` GPL-3.0-or-later VRAM/RAM ports.
 
 See [CHANGES.md](CHANGES.md) for the full technical breakdown against upstream and sibling branches.
+
+## [v0.3.0-testfix.1] – 2026-12-13 (`rt-off-freaky`)
+
+- Update upstream `freaky-larp-group/freaky-larp` from `2.1.1` (`1d40a7e`) to **`3.0.6`** (`31b1f12`) and reapply the 4-pillar RDNA 1 no-RT compatibility layer (preserving `thin::for_external` in `raw_host_list`/`with_state`, `Res` + `Upscaler`/`Frame Gen` F9 overlay rows, and `MrEikka/jaxe` ports).
 
 ## [v0.3.0] – 2026-12-10 (`rt-off-freaky`)
 

@@ -7459,7 +7459,9 @@ pub(crate) fn settle_now(why: usize) {
     if !late() {
         return;
     }
-    let Some(host) = host() else {
+    // Without a published host there are no flights to settle. A CPU fence
+    // wait must neither start nor wait for the creation of the D3D12 device.
+    let Some(host) = host_if_initialized() else {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
@@ -8136,12 +8138,16 @@ fn hand_back(back: &[Declared]) {
 }
 
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
-/// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
-const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
+/// Maximum total bytes for inlining non-readback buffer copies onto `GRAPHICS`
+/// (`pre_graphics`) on UMA hosts and AMD/RADV. Capped at 1 MiB / 512 copies so
+/// massive camera-pan geometry streaming bursts run asynchronously on the copy
+/// queue instead of spiking the submit thread 5-10 ms.
+const INLINE_COPY_MAX_BYTES: u64 = 1 << 20;
+const INLINE_COPY_MAX_COUNT: usize = 512;
 
 /// Whether small non-readback buffer copies in `GRAPHICS` submissions inline
 /// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES`: `0` disables,
-/// `1` forces, unset defaults to enabled on UMA hosts).
+/// `1` forces, unset defaults to enabled on UMA hosts and AMD under Wine/RADV).
 fn inline_small_copies(host: &Host) -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() {
@@ -8149,7 +8155,82 @@ fn inline_small_copies(host: &Host) -> bool {
         Some("0") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(|| host.is_uma())
+    asked.unwrap_or_else(|| host.is_uma() || (on_wine() && host.is_amd()))
+}
+
+/// `LARP_MIRROR_BUDGET_US`: optional per-frame time budget (microseconds) for
+/// `texture_drain` `descriptor::mirror_now` bursts. Defaults to `0` (unlimited)
+/// because delaying descriptor mirroring across frames can cause texture
+/// flickering when streaming queues back up.
+fn mirror_budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_MIRROR_BUDGET_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+fn mirror_batch(mut handles: Vec<u64>, mark_tried: bool) {
+    if handles.is_empty() {
+        return;
+    }
+    if handles.len() > 1 {
+        handles.sort_unstable();
+        handles.dedup();
+    }
+    for handle in handles {
+        crate::descriptor::mirror_now(handle);
+        if mark_tried {
+            crate::texevents::tried(handle);
+        }
+    }
+}
+
+/// Paces `drained.mirrors` across frames under `LARP_MIRROR_BUDGET_US`
+/// so large camera-pan streaming bursts do not stall a single frame.
+fn mirror_drain_paced(mut handles: Vec<u64>) {
+    static PENDING: Mutex<std::collections::VecDeque<u64>> = Mutex::new(std::collections::VecDeque::new());
+    static MIRROR_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static MIRROR_SPENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let base_budget = mirror_budget_us();
+    if base_budget == 0 {
+        mirror_batch(handles, false);
+        return;
+    }
+    if handles.len() > 1 {
+        handles.sort_unstable();
+        handles.dedup();
+    }
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.extend(handles);
+    if pending.is_empty() {
+        return;
+    }
+    let frame = crate::frame::current();
+    if MIRROR_FRAME.load(Ordering::Relaxed) != frame {
+        MIRROR_FRAME.store(frame, Ordering::Relaxed);
+        MIRROR_SPENT_US.store(0, Ordering::Relaxed);
+    }
+    // Widen budget only during massive load-screen backlogs (>16384 handles).
+    let budget = if pending.len() > 16384 { base_budget.saturating_mul(2) } else { base_budget };
+    let already_us = MIRROR_SPENT_US.load(Ordering::Relaxed);
+    if already_us >= budget {
+        return;
+    }
+    let remaining_us = budget - already_us;
+    let started = std::time::Instant::now();
+    let mut done = 0usize;
+    while let Some(handle) = pending.pop_front() {
+        crate::descriptor::mirror_now(handle);
+        done += 1;
+        // Check clock every 4 handles so slow SRV batches do not overshoot `remaining_us`.
+        if done & 3 == 0 && started.elapsed().as_micros() as u64 >= remaining_us {
+            break;
+        }
+    }
+    MIRROR_SPENT_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// `LARP_ASYNC_TEX_RECORD`: record `Host::texture_drain` `CopyTextureRegion` +
@@ -9071,6 +9152,7 @@ impl Host {
             let can_inline = queue == crate::queues::GRAPHICS
                 && inline_small_copies(self)
                 && total_bytes <= INLINE_COPY_MAX_BYTES
+                && copy_total <= INLINE_COPY_MAX_COUNT
                 && copy_queue_idle;
             if !pieces.is_empty() {
                 let t_sp = std::time::Instant::now();
@@ -9114,7 +9196,7 @@ impl Host {
                 }
             }
             let t_cp = std::time::Instant::now();
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
+            if !can_inline || !self.copy_send_inline_graphics(number, &copies, pre.as_deref_mut()) {
                 if !pieces.is_empty() && can_inline {
                     // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
                     self.copies_behind_tiles();
@@ -9170,10 +9252,7 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::before_buffer_copy_dest(&list);
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -9258,7 +9337,7 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                crate::barriers::before_buffer_copy_dest(&list);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
@@ -9352,12 +9431,23 @@ impl Host {
 
     /// Records small non-readback copies directly onto the `GRAPHICS` queue
     /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
-    fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
+    fn copy_send_inline_graphics(
+        &self,
+        number: u64,
+        copies: &[CopyRef<'_>],
+        mut pre: Option<&mut Vec<Option<ID3D12CommandList>>>,
+    ) -> bool {
         if copies.is_empty() {
             return true;
         }
-        let mut runs = copy_runs(copies);
-        if runs.is_empty() {
+        let opt = crate::perf_flags::opt_copy_batch();
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let count = runs.len();
+        if count == 0 {
             return true;
         }
         let Some((lease, list)) = self.small_list() else {
@@ -9367,9 +9457,12 @@ impl Host {
             keep_small(number, (lease, list), Vec::new());
             return false;
         };
-        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
+        // Non-readback `pieces`/`taken`/`bufobj`/`heap` copies never overwrite
+        // memory read by in-flight compute flights (matching `copy_send_refs`),
+        // so only mark `sends_made` so future compute flights order behind them
+        // instead of stalling graphics behind every in-flight compute flight.
+        self.sends_made.store(true, Ordering::Relaxed);
         crate::cardzones::layer(&list, true, "layer: inline UMA small buffer copies");
-        let opt = crate::perf_flags::opt_copy_batch();
         let copy_between = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COPY,
             SyncAfter: D3D12_BARRIER_SYNC_COPY,
@@ -9396,23 +9489,35 @@ impl Host {
         // SAFETY: `list` is open on a DIRECT allocator and all source/dest buffers stay alive until `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
-                for (r_idx, run) in runs.iter_mut().enumerate() {
+                for r_idx in 0..count {
                     if r_idx > 0 {
                         list7.Barrier(&[between_group]);
                     }
-                    copy_runs_emit(&list, copies, run, opt, &mut local);
+                    runs.emit(r_idx, info, opt, |i, len| {
+                        let c = &copies[i];
+                        // SAFETY: open list; caller keeps both buffers alive until submission finishes.
+                        list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len);
+                        local[2 * c.class as usize] += 1;
+                        local[2 * c.class as usize + 1] += len;
+                    });
                 }
                 list7.Barrier(&[after_group]);
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                if let Some(target) = pre.as_deref_mut() {
+                    target.push(Some(list.cast()?));
+                } else {
+                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                }
                 Ok(())
             })
         };
         if let Err(e) = sent {
             fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
         }
-        self.card_sent(crate::queues::GRAPHICS);
+        if pre.is_none() {
+            self.card_sent(crate::queues::GRAPHICS);
+        }
         keep_small(number, (lease, list), Vec::new());
         record_copy_stats(local, 0);
         true
@@ -9640,14 +9745,18 @@ impl Host {
             ensure_tex_recorder();
             let t1_pre = std::time::Instant::now();
             let (lock, cv) = ready_drain();
-            let batches: Vec<ReadyDrainBatch> = {
+            let (batches, any_live): (Vec<ReadyDrainBatch>, bool) = {
                 let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while q.recording {
                     q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
                 }
                 let drained: Vec<ReadyDrainBatch> = q.ready.drain(..).collect();
+                let mut any_live = false;
                 for b in &drained {
                     for h in &b.textures {
+                        if h.ready() {
+                            any_live = true;
+                        }
                         h.set_sent(number);
                         q.in_flight_ready.remove(&(std::sync::Arc::as_ptr(h) as usize));
                     }
@@ -9655,13 +9764,21 @@ impl Host {
                 if !drained.is_empty() {
                     cv.notify_all();
                 }
-                drained
+                (drained, any_live)
             };
             let wait_us = t1_pre.elapsed().as_micros() as u64;
             DRAIN_REC_SUB[0].fetch_add(wait_us, Ordering::Relaxed);
             let t1_sub = std::time::Instant::now();
             if !batches.is_empty() {
-                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+                // Brand-new `!ready()` textures have never been transitioned to
+                // shader-read or seen by any in-flight compute flight, so they
+                // do not need to stall graphics behind in-flight compute — only
+                // mark `sends_made` so subsequent compute flights order behind them.
+                if any_live {
+                    self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+                } else {
+                    self.sends_made.store(true, Ordering::Relaxed);
+                }
                 for batch in batches {
                     if let Some(target) = pre.as_deref_mut() {
                         target.push(Some(batch.cmd));
@@ -9690,15 +9807,16 @@ impl Host {
             let t1_rec = std::time::Instant::now();
             self.texture_drain(number, drained, pre);
             TEX_SUB[4].fetch_add(t1_rec.elapsed().as_micros() as u64, Ordering::Relaxed);
+        } else {
+            let t_mir = std::time::Instant::now();
+            mirror_drain_paced(Vec::new());
+            DRAIN_REC_SUB[3].fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         let t2 = std::time::Instant::now();
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
-            }
+            mirror_batch(due, true);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -9734,9 +9852,15 @@ impl Host {
         }
         if !drained.uploads.is_empty() {
             let t_left = std::time::Instant::now();
-            // (Its textures are the title's streamed ones, named by views
-            // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            // Brand-new `!ready()` textures have never been read by any in-flight
+            // compute flight; only stall graphics behind compute when updating
+            // an already-live texture. Always mark `sends_made` so future
+            // compute submissions wait for these uploads.
+            if drained.uploads.iter().any(|u| u.hosted.ready()) {
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            } else {
+                self.sends_made.store(true, Ordering::Relaxed);
+            }
             let read = crate::texevents::shader_read();
             let Some((lease, list)) = self.small_list() else {
                 fail(format_args!("no host list for the texture events' uploads"));
@@ -9821,13 +9945,9 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        if !drained.mirrors.is_empty() {
-            let t_mir = std::time::Instant::now();
-            for handle in drained.mirrors {
-                crate::descriptor::mirror_now(handle);
-            }
-            DRAIN_REC_SUB[3].fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
-        }
+        let t_mir = std::time::Instant::now();
+        mirror_drain_paced(drained.mirrors);
+        DRAIN_REC_SUB[3].fetch_add(t_mir.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -9869,6 +9989,7 @@ impl Host {
             };
             self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
             let mut all_shows = Vec::new();
+            let mut all_pairs = Vec::new();
             for batch in batches {
                 if let Some(target) = pre.as_deref_mut() {
                     target.push(Some(batch.cmd));
@@ -9880,15 +10001,17 @@ impl Host {
                 }
                 for (handle, hosted) in batch.shows {
                     hosted.set_sent(number);
-                    crate::texevents::handle_sent(handle, &hosted);
-                    crate::mips::sent(handle);
                     all_shows.push(handle);
+                    all_pairs.push((handle, hosted));
                 }
                 keep_small(number, (batch.lease, batch.list), Vec::new());
                 for buffer in batch.buffers {
                     retire(buffer);
                 }
             }
+            crate::texevents::handles_sent(&all_pairs);
+            crate::mips::sent_batch(&all_shows);
+            drop(all_pairs);
             if pre.is_none() {
                 self.card_sent(crate::queues::GRAPHICS);
             }
@@ -10088,16 +10211,12 @@ impl Host {
         for s in &seen {
             s.hosted.drained();
         }
-        for (handle, hosted) in &shows {
+        for (_, hosted) in &shows {
             hosted.set_sent(number);
-            // One exchanged with no drain's copies behind it waited behind
-            // the handle's entry: it is the entry from here on, before the
-            // handle's slots are made again below.
-            crate::texevents::handle_sent(*handle, hosted);
-            // A loaded handle's upload is on the queue ahead of anything
-            // sent from here on (`crate::mips::level_image`).
-            crate::mips::sent(*handle);
         }
+        crate::texevents::handles_sent(&shows);
+        let handles: Vec<u64> = shows.iter().map(|(handle, _)| *handle).collect();
+        crate::mips::sent_batch(&handles);
         keep_small(number, (lease, list), Vec::new());
         if pre.is_none() {
             self.card_sent(crate::queues::GRAPHICS);
@@ -10110,7 +10229,7 @@ impl Host {
             crate::mips::put_back(rest);
         }
         drop(ops);
-        let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
+        drop(shows);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
         for slot in slots {
@@ -10398,6 +10517,15 @@ impl Host {
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
         let declared: Vec<Declared> = back.iter().filter(|(s, _)| s.carded()).map(|(s, r)| (s.clone(), r.clone())).collect();
+        // Fast path: when no card shadow is declared, dirty, or queued for
+        // card-to-card copy, skip scanning every in-flight COMPUTE flight
+        // (`LINE` lock + `FastSet` build) and taking `QUEUE_ORDER`.
+        if declared.is_empty()
+            && !crate::shadow::has_card_dirty()
+            && CARD_COPIES.with(|c| c.borrow().is_empty())
+        {
+            return None;
+        }
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -13759,10 +13887,7 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                crate::barriers::before_buffer_copy_source(list);
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -14091,10 +14216,7 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            crate::barriers::before_buffer_copy_source(&self.list);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
@@ -15890,10 +16012,13 @@ fn buffers() -> u32 {
     if let Some(n) = asked {
         return n;
     }
-    if on_wine()
-        && is_uma_if_ready()
-        && (crate::dlssfg::generated_each() > 0
-            || std::env::var("LARP_FRAME_GENERATION").is_ok_and(|v| !v.trim().is_empty() && v.trim() != "off"))
+    // Frame generation (FSR / XeSS / DLSS) presents an interpolated frame plus
+    // the real frame each game tick; with only 2 backbuffers, `Present()`
+    // hard-blocks 25-55 ms waiting for a free backbuffer. Always use 3 buffers
+    // when frame generation is enabled (not only on UMA).
+    if crate::dlssfg::generated_each() > 0
+        || std::env::var("LARP_FRAME_GENERATION")
+            .is_ok_and(|v| !v.trim().is_empty() && !v.trim().eq_ignore_ascii_case("off"))
     {
         3
     } else {
@@ -16174,6 +16299,18 @@ impl Headline {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct JitterSample {
+    dt_us: u32,
+    present_call_us: u32,
+    present_tot_us: u32,
+    prep_us: u32,
+    gpu_wait_us: u32,
+    mir_us: u32,
+    draws: u64,
+    air: u32,
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -16192,10 +16329,15 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    present_calls: Vec<u32>,
+    prev_jitter: Option<JitterSample>,
+    worst_jump: Option<(JitterSample, JitterSample, u32)>,
+    prev_jitter_counters: (u64, u64, u64, u64),
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
     prev_spike: ([u64; 8], [u64; 5], [u64; 2], u64),
+    prev_spike_small: [u64; 4],
 }
 
 impl Meter {
@@ -16210,9 +16352,14 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            present_calls: Vec::new(),
+            prev_jitter: None,
+            worst_jump: None,
+            prev_jitter_counters: (0, 0, 0, crate::draw::drawn()),
             caption: None,
             plots: Plots::new(),
             prev_spike: ([0; 8], [0; 5], [0; 2], 0),
+            prev_spike_small: [0; 4],
         }
     }
 
@@ -16244,12 +16391,121 @@ impl Meter {
                 at(&steps, 0.95),
                 at(&steps, 1.0),
             );
+            let mut pcalls = std::mem::take(&mut self.present_calls);
+            if !pcalls.is_empty() {
+                pcalls.sort_unstable();
+                if let Some((a, b, jump)) = self.worst_jump.take() {
+                    tracing::info!(
+                        "  jitter breakdown: present_call med {:.2} ms, p95 {:.2}, max {:.2} | worst jump {:.1}->{:.1} ms \
+                         (d={:.1}): pcall {:.1}->{:.1}, ptot {:.1}->{:.1}, prep {:.1}->{:.1}, gpu_wait {:.1}->{:.1}, \
+                         mir {:.1}->{:.1}, draws {}->{}, air {}->{}",
+                        at(&pcalls, 0.5),
+                        at(&pcalls, 0.95),
+                        at(&pcalls, 1.0),
+                        f64::from(a.dt_us) / 1e3,
+                        f64::from(b.dt_us) / 1e3,
+                        f64::from(jump) / 1e3,
+                        f64::from(a.present_call_us) / 1e3,
+                        f64::from(b.present_call_us) / 1e3,
+                        f64::from(a.present_tot_us) / 1e3,
+                        f64::from(b.present_tot_us) / 1e3,
+                        f64::from(a.prep_us) / 1e3,
+                        f64::from(b.prep_us) / 1e3,
+                        f64::from(a.gpu_wait_us) / 1e3,
+                        f64::from(b.gpu_wait_us) / 1e3,
+                        f64::from(a.mir_us) / 1e3,
+                        f64::from(b.mir_us) / 1e3,
+                        a.draws,
+                        b.draws,
+                        a.air,
+                        b.air,
+                    );
+                }
+                pcalls.clear();
+                self.present_calls = pcalls;
+            }
         }
         times.clear();
         self.intervals = times;
+        self.worst_jump = None;
+    }
+
+    /// Counts a presented frame with per-frame jitter telemetry.
+    fn frame_with_jitter(&mut self, hwnd: HWND, present_call_us: u32, present_tot_us: u32, air: u32) {
+        self.present_calls.push(present_call_us);
+        let cur_prep = SUBMISSION_US[0].load(Ordering::Relaxed);
+        let cur_gpu = SUBMISSION_US[1].load(Ordering::Relaxed);
+        let cur_mir = DRAIN_REC_SUB[3].load(Ordering::Relaxed);
+        let cur_draws = crate::draw::drawn();
+        let (p_prep, p_gpu, p_mir, p_draws) = self.prev_jitter_counters;
+        self.prev_jitter_counters = (cur_prep, cur_gpu, cur_mir, cur_draws);
+        let prep_us = cur_prep.saturating_sub(p_prep).min(u64::from(u32::MAX)) as u32;
+        let gpu_wait_us = cur_gpu.saturating_sub(p_gpu).min(u64::from(u32::MAX)) as u32;
+        let mir_us = cur_mir.saturating_sub(p_mir).min(u64::from(u32::MAX)) as u32;
+        let draws = cur_draws.saturating_sub(p_draws);
+        if prep_us >= 10_000 {
+            let cur_p: [u64; 8] = std::array::from_fn(|i| PREP_STAGES[i].load(Ordering::Relaxed));
+            let cur_t: [u64; 5] = std::array::from_fn(|i| TEX_SUB[i].load(Ordering::Relaxed));
+            let cur_sm: [u64; 4] = std::array::from_fn(|i| SMALL_SUB[i].load(Ordering::Relaxed));
+            let dp = |i: usize| cur_p[i].saturating_sub(self.prev_spike.0[i]) as f64 / 1000.0;
+            let dt = |i: usize| cur_t[i].saturating_sub(self.prev_spike.1[i]) as f64 / 1000.0;
+            let dsm = |i: usize| cur_sm[i].saturating_sub(self.prev_spike_small[i]) as f64 / 1000.0;
+            tracing::info!(
+                "  prep spike: {:.1} ms (run_def={:.1}, prelude={:.1}, flush={:.1}, snap={:.1}, tex={:.1} \
+                 [mips={:.1}, drain={:.1}, due={:.1}, open={:.1}], small={:.1} [gather={:.1}, sparse={:.1}, copy_q={:.1}, own={:.1}], card_before={:.1})",
+                f64::from(prep_us) / 1000.0,
+                dp(1),
+                dp(2),
+                dp(3),
+                dp(4),
+                dp(5),
+                dt(0),
+                dt(1) + dt(4),
+                dt(2),
+                dt(3),
+                dp(6),
+                dsm(0),
+                dsm(1),
+                dsm(2),
+                dsm(3),
+                dp(7),
+            );
+            self.prev_spike.0 = cur_p;
+            self.prev_spike.1 = cur_t;
+            self.prev_spike_small = cur_sm;
+        } else {
+            self.prev_spike.0 = std::array::from_fn(|i| PREP_STAGES[i].load(Ordering::Relaxed));
+            self.prev_spike.1 = std::array::from_fn(|i| TEX_SUB[i].load(Ordering::Relaxed));
+            self.prev_spike_small = std::array::from_fn(|i| SMALL_SUB[i].load(Ordering::Relaxed));
+        }
+        let now = std::time::Instant::now();
+        let dt_us = self
+            .presented
+            .map(|before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+        if let Some(dt_us) = dt_us {
+            let sample = JitterSample {
+                dt_us,
+                present_call_us,
+                present_tot_us,
+                prep_us,
+                gpu_wait_us,
+                mir_us,
+                draws,
+                air,
+            };
+            if let Some(prev) = self.prev_jitter {
+                let jump = prev.dt_us.abs_diff(sample.dt_us);
+                if self.worst_jump.is_none_or(|(_, _, best)| jump > best) {
+                    self.worst_jump = Some((prev, sample, jump));
+                }
+            }
+            self.prev_jitter = Some(sample);
+        }
+        self.frame_at(hwnd, now);
     }
 
     /// Counts a presented frame.
+    #[allow(dead_code)]
     fn frame(&mut self, hwnd: HWND) {
         self.frame_at(hwnd, std::time::Instant::now());
     }
@@ -16463,6 +16719,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -16492,6 +16749,7 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
+            crate::submitahead::line(line_frames);
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]
@@ -16740,6 +16998,47 @@ mod headline_tests {
     }
 }
 
+/// One test run alone in a process of its own: the test binary started again
+/// for that test, for tests that read or change process-wide state other tests
+/// of the binary also touch.
+#[cfg(test)]
+mod alone_in_process {
+    /// Set, to the test's name, in the process [`start`] starts.
+    const MARKER: &str = "TEST_ALONE_OF";
+
+    /// Where the process is the one [`start`] made for the test `name` of
+    /// `module` (a `module_path!()`), runs `body`; where there is no marker,
+    /// starts that process with `envs` set; a process with the marker set for
+    /// another test (or by the caller) fails, so that isolation is never
+    /// skipped.
+    pub(super) fn alone(module: &str, name: &str, envs: &[(&str, &str)], body: impl FnOnce()) {
+        match std::env::var(MARKER) {
+            Ok(of) if of == name => body(),
+            Ok(of) => panic!("{MARKER} is {of:?} in the process of test {name:?}"),
+            Err(_) => start(module, name, envs),
+        }
+    }
+
+    /// Starts the test binary for the test `name` of `module` alone, with
+    /// `envs` set, and checks it passed.
+    pub(super) fn start(module: &str, name: &str, envs: &[(&str, &str)]) {
+        let path = module.split_once("::").map_or(module, |(_, rest)| rest);
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
+            .env(MARKER, name)
+            .envs(envs.iter().copied())
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+    }
+}
+
 #[cfg(test)]
 mod meter_tests {
     use std::sync::Arc;
@@ -16889,40 +17188,17 @@ mod meter_tests {
         meter.frame_at(hwnd, now);
     }
 
-    /// Set, to the test's name, in the process [`alone`] starts.
-    const ALONE: &str = "LARP_METER_TEST_ALONE";
-
-    /// Runs `body` as the only test of a process of its own: the test
-    /// binary started again for the test `name` of this module, so that no
-    /// other test, on a device machine ones that make host objects, send
-    /// lists and take the card's clock, bumps the process-wide counters a
-    /// Meter reads while it runs. Where the process is that one, runs `body`;
-    /// a process with the variable set for another test (or by the caller)
-    /// fails, so that isolation is never skipped.
+    /// Runs `body` as the only test of a process of its own (see
+    /// [`super::alone_in_process`]), so that no other test, on a device
+    /// machine ones that make host objects, send lists and take the card's
+    /// clock, bumps the process-wide counters a Meter reads while it runs.
     fn alone(name: &str, body: impl FnOnce()) {
-        match std::env::var(ALONE) {
-            Ok(of) if of == name => return body(),
-            Ok(of) => panic!("{ALONE} is {of:?} in the process of test {name:?}"),
-            Err(_) => start_alone(name),
-        }
+        super::alone_in_process::alone(module_path!(), name, &[], body);
     }
 
     /// Starts the test binary for the test `name` alone and checks it passed.
     fn start_alone(name: &str) {
-        let path = module_path!();
-        let path = path.split_once("::").map_or(path, |(_, rest)| rest);
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("{path}::{name}"), "--test-threads=1"])
-            .env(ALONE, name)
-            .output()
-            .expect("the test binary started again");
-        let said = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        // One test run: a name that matches none passes with 0.
-        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        super::alone_in_process::start(module_path!(), name, &[]);
     }
 
     /// A thread that bumps counters a Meter reads, as device tests of other
@@ -18656,6 +18932,8 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
+        let present_entered = std::time::Instant::now();
+        crate::list::thin_frame(present_entered);
         let texture = &shown.texture;
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -18939,11 +19217,14 @@ impl Host {
                 } else if xefg_live {
                     crate::xefg::after_present();
                 }
+                let present_call_elapsed = called.elapsed();
                 if flown != 0 {
-                    present_ahead(flown, air, called.elapsed());
+                    present_ahead(flown, air, present_call_elapsed);
                 }
+                let pcall_us = present_call_elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
+                let ptot_us = present_entered.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                p.meter.frame_with_jitter(p.hwnd, pcall_us, ptot_us, air.min(u64::from(u32::MAX)) as u32);
             }
-            p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -21127,8 +21408,25 @@ mod timing_switch_tests {
 
 #[cfg(test)]
 mod initialized_host_tests {
-    use super::initialized;
+    use super::{HOST, initialized, late, settle_for_fence};
     use std::sync::OnceLock;
+
+    #[test]
+    fn early_fence_wait_does_not_create_a_host() {
+        // `LARP_GPU_TIMING=0` makes `late()` true in the process of its own, so
+        // `settle_now` reaches its `host_if_initialized()` branch.
+        super::alone_in_process::alone(
+            module_path!(),
+            "early_fence_wait_does_not_create_a_host",
+            &[("LARP_GPU_TIMING", "0")],
+            || {
+                assert!(late());
+                assert!(HOST.get().is_none());
+                settle_for_fence();
+                assert!(HOST.get().is_none(), "a CPU fence wait initialized D3D12");
+            },
+        );
+    }
 
     #[test]
     fn optional_lookup_does_not_initialize_the_cell() {
@@ -21328,6 +21626,11 @@ pub(crate) mod pix_test_support {
     unsafe impl Sync for SyncVtbl {}
 
     static MOCK_VTBL: SyncVtbl = SyncVtbl(build_mock_vtbl());
+
+    /// Runs the mock list's CPU steps through the normal submission path.
+    pub(crate) fn submit_deferred(list: &HostList) {
+        assert!(list.run_deferred(&mut Batch::default()));
+    }
 
     /// Builds a standalone [`HostList`] backed by an in-memory COM vtable so
     /// list PIX marker/depth/close unit tests never create a hardware D3D12 device.

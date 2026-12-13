@@ -256,6 +256,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         std::env::var(var).ok()?
     };
     let value = match s.target {
+        // auto, a preset's letter (A to O) or NGX's number for it (0 auto).
+        Target::DlssPreset => dlss_preset_value(&text),
         // One of the option's own values, by its text (as `settings.ini`
         // takes it), or a part of the output's size.
         Target::UpscalerScale => {
@@ -280,7 +282,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -380,7 +382,8 @@ fn env_values(s: &Setting) -> String {
     match s.target {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
-        Target::Upscaler => format!("{}, or 0 to 3", names()),
+        Target::Upscaler => format!("{}, or 0 to 4", names()),
+        Target::DlssPreset => format!("{}, or another preset letter A to O", names()),
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
@@ -411,6 +414,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(2.0 / 3.0)),
+        Target::DlssPreset => larp_gpu::dlss::ask_preset(value.map(|v| v as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
@@ -443,6 +447,13 @@ fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
+    if target == Target::DlssPreset && !text.eq_ignore_ascii_case("auto") {
+        // The preset's letter with its DLSS generation (product names, the
+        // same in every language): "M (DLSS 4.5)".
+        if let Some(preset) = dlss_preset_value(text) {
+            return larp_gpu::dlss::preset_label(preset as u32);
+        }
+    }
     let key = match text {
         "off" => Some("menu.choice.off"),
         "on" => Some("menu.choice.on"),
@@ -468,6 +479,23 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
 }
 
+/// A DLSS preset as `settings.ini` or `LARP_DLSS_PRESET` gives it: `auto`
+/// (0), a letter A to O, or NGX's number 0 to 15.
+fn dlss_preset_value(text: &str) -> Option<f64> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("auto") {
+        return Some(0.0);
+    }
+    match t.parse::<u32>() {
+        Ok(n) if n <= 15 => Some(f64::from(n)),
+        Ok(_) => None,
+        Err(_) => match t.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Some(f64::from(c - b'A' + 1)),
+            _ => None,
+        },
+    }
+}
+
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -475,6 +503,7 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -1068,6 +1097,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssPreset
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1121,6 +1151,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::DlssPreset
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
@@ -1637,7 +1668,7 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, d4r, or 0 to 4"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
@@ -1646,6 +1677,8 @@ mod tests {
             own_env(by_key("upscaler"), "3"),
             Some(("3".to_owned(), 3.0))
         );
+        assert_eq!(own_env(by_key("upscaler"), "4"), Some(("4".to_owned(), 4.0)));
+        assert_eq!(own_env(by_key("upscaler"), "D4R"), Some(("D4R".to_owned(), 4.0)));
         assert_eq!(
             own_env(by_key("frame_generator"), "4"),
             Some(("4".to_owned(), 4.0))
