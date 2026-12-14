@@ -5,6 +5,11 @@ Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [ice
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
+## [Unreleased] – 2026-12-14 (`rt-off`)
+
+- `8493881` (2026-12-14) Fix mesh-fallback `capture_stage` / `bind_stage` passing `None` for `list_ctx` (restores all mesh-fallback draws on RDNA 1).
+- `9dc8bd4` (2026-12-14) Force `MeshExact::Off` when lowering mesh-as-compute so `setMeshOutputCounts` is never emitted into compute DXIL (fixes Mesa ACO `@set_vertex_and_primitive_count` abort).
+
 ## [v0.3.0-testfix.1] – 2026-12-13 (`rt-off`)
 
 - GFX10.1 (RDNA 1) driver-guided stability & performance improvements (analyzed against Mesa RADV/ACO & `vkd3d-proton`):

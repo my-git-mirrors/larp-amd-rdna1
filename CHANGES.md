@@ -4,7 +4,7 @@ This document lists the specific changes and differences on the **`rt-off`** bra
 
 - **Direct upstream base:** [iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd) **`amd-4.7.3`** (commit `3b762b7`), based on `larp 1.3`.
 - **Ported / adapted concepts:** Mode A no-RT shadow-ray replacement & screen-space ambient/reflection/haze stand-in adapted from `VIctory-RDNA1-Hybrid` / `VIctory-xmem` and redesigned for `larp-amd`'s DXIL emitter, D3D12 command recorder, and Wave64 RDNA 1 GPU execution.
-- **Sibling active branches:** `rt-off-freaky` (`freaky-larp 3.0.6`) and `rt-off-vodka` (`skuza-oss/vodka` + `VGLALALA/vodka-rdna`).
+- **Sibling active branches:** `rt-off-freaky` (`freaky-larp 3.0.6`) and `rt-off-vodka` (`skuza-oss/vodka 0.7.3` + `VGLALALA/vodka-rdna 1.4.1-pre.2`).
 
 ---
 
@@ -14,7 +14,7 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 
 ### Pillar 1 — Mesh-as-Compute + 3-Phase Batched Deferred Draw Execution
 - **`crates/larp-shader/src/emit/mesh_vs.rs`** *(new)*, **`crates/larp-shader/src/emit/lower.rs`**, **`crates/larp-shader/src/emit/mod.rs`**, **`crates/larp-shader/src/emit/shader.rs`**:
-  - Lowers Xbox Series mesh shaders to DXIL compute shaders + generated passthrough vertex shaders (`translate_mesh_as_compute`) with 128-bit aligned VMEM loads/stores (`mesh_out_store_at`, `mesh_out_store`, `mesh_group_id`) and a custom synthetic-barycentric vertex shader variant when the paired pixel shader uses `SV_Barycentrics`.
+  - Lowers Xbox Series mesh shaders to DXIL compute shaders + generated passthrough vertex shaders (`translate_mesh_as_compute`) with 128-bit aligned VMEM loads/stores (`mesh_out_store_at`, `mesh_out_store`, `mesh_group_id`), forces `MeshExact::Off` when lowering mesh-as-compute (preventing Mesa ACO `@set_vertex_and_primitive_count` aborts), and emits a custom synthetic-barycentric vertex shader variant when the paired pixel shader uses `SV_Barycentrics`.
 - **`crates/larp-gpu/src/mesh_indirect.rs`** *(new)*:
   - GPU compute converter translating Xbox indirect mesh dispatch arguments into host indirect compute + draw command buffers.
 - **`crates/larp-gpu/src/host.rs`**:
@@ -24,7 +24,7 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
     1. Batched indirect argument conversion under one PSO bind + one barrier.
     2. Back-to-back mesh-as-compute dispatches + one `COMPUTE -> VERTEX|INDEX` barrier.
     3. Back-to-back graphics draws inside an uninterrupted render pass.
-  - Uses a stack array in `ensure_heaps` and flushes pending mesh batches before non-mesh draws, dispatches, barriers, copies, clears, and list close.
+  - Uses a stack array in `ensure_heaps`, passes a live `list_ctx` in `capture_stage`/`bind_stage` so deferred mesh draws always resolve descriptor tables, and flushes pending mesh batches before non-mesh draws, dispatches, barriers, copies, clears, and list close.
 - **`crates/larp-gpu/src/pipeline.rs`**, **`crates/larp-gpu/src/pipeline/host.rs`**, **`crates/larp-gpu/src/shader_cache.rs`**:
   - Builds and caches dual-PSO (`compute` + `draw`) `MeshFallback` pipelines on disk (`TranslateMeshFallback`, `MFB2` format) with a release `assert_eq!` guard verifying `KEYED` byte alignment.
 
