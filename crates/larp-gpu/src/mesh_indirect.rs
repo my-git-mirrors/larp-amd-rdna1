@@ -72,11 +72,12 @@ void main() {
         if (gy == 0u || gz == 0u || g > 65535u || g > capacity) {
             g = 0u;
         }
+        uint active = g > 0u ? 1u : 0u;
         commands[0] = g;
-        commands[1] = 1u;
-        commands[2] = 1u;
+        commands[1] = active;
+        commands[2] = active;
         commands[4] = primitives * 3u * g;
-        commands[5] = 1u;
+        commands[5] = active;
         commands[6] = 0u;
         commands[7] = 0u;
         if (!expanded) {
@@ -107,9 +108,10 @@ void main() {
         commands[c + 3u] = ia.y;
         commands[c + 4u] = pa.x;
         commands[c + 5u] = pa.y;
+        uint active = g > 0u ? 1u : 0u;
         commands[c + 6u] = g;
-        commands[c + 7u] = 1u;
-        commands[c + 8u] = 1u;
+        commands[c + 7u] = active;
+        commands[c + 8u] = active;
         commands[c + 9u] = 0u;
 
         uint first = used * primitives * 3u;
@@ -117,7 +119,7 @@ void main() {
         commands[d + 0u] = va.x;
         commands[d + 1u] = va.y;
         commands[d + 2u] = primitives * 3u * g;
-        commands[d + 3u] = 1u;
+        commands[d + 3u] = active;
         commands[d + 4u] = first;
         commands[d + 5u] = 0u;
         if (!expanded) {

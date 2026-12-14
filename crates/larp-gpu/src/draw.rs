@@ -6485,13 +6485,23 @@ impl State {
                     list.list.SetComputeRootSignature(&p.root);
                     self.host_roots[1] = root_raw;
                     self.sent.begin(true);
+                    let list_id = list.id();
+                    if self.kept_list != list_id {
+                        self.kept_list = list_id;
+                        self.kept_ptrs.clear();
+                        self.noted_pipelines.clear();
+                        self.kept_unk.clear();
+                    }
+                    self.keep_unk(list, root_raw, p.root_unk.as_ref());
                 }
-                if self.host_pipeline != f.compute.as_raw() as usize {
+                let cs_raw = f.compute.as_raw() as usize;
+                if self.host_pipeline != cs_raw {
                     list.list.SetPipelineState(&f.compute);
-                    self.host_pipeline = f.compute.as_raw() as usize;
-                    list.used_pipeline(&p.name);
+                    self.host_pipeline = cs_raw;
+                    if self.noted_pipelines.insert(cs_raw) {
+                        list.used_pipeline(&p.name);
+                    }
                     list.keep(&f.compute);
-                    list.keep(&p.root);
                 }
                 self.sent.replay_captured(list, true, &item.cs_args);
             }
@@ -6550,6 +6560,8 @@ impl State {
 
         // Single post-compute barrier for the entire batch.
         if any_ran {
+            list.note_gpu_work();
+            list.bump_indirect_epoch();
             let (after_sync, after_access) = if any_indexed {
                 (
                     D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_INDEX_INPUT,
@@ -6608,13 +6620,29 @@ impl State {
                     list.list.SetGraphicsRootSignature(&p.root);
                     self.host_roots[0] = root_raw;
                     self.sent.begin(false);
+                    let list_id = list.id();
+                    if self.kept_list != list_id {
+                        self.kept_list = list_id;
+                        self.kept_ptrs.clear();
+                        self.noted_pipelines.clear();
+                        self.kept_unk.clear();
+                    }
+                    self.keep_unk(list, root_raw, p.root_unk.as_ref());
                 }
                 if self.host_pipeline != pso_raw {
+                    let list_id = list.id();
+                    if self.kept_list != list_id {
+                        self.kept_list = list_id;
+                        self.kept_ptrs.clear();
+                        self.noted_pipelines.clear();
+                        self.kept_unk.clear();
+                    }
                     list.list.SetPipelineState(&p.pso);
                     self.host_pipeline = pso_raw;
-                    list.used_pipeline(&p.name);
-                    list.keep(&p.pso);
-                    list.keep(&p.root);
+                    if self.noted_pipelines.insert(pso_raw) {
+                        list.used_pipeline(&p.name);
+                    }
+                    self.keep_unk(list, pso_raw, p.pso_unk.as_ref());
                 }
                 self.sent.replay_captured(list, false, &item.ps_args);
             }

@@ -66,8 +66,12 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 - **`crates/larp-gpu/src/nodof.rs`**, **`pipeline.rs`**: Optional GFX10 binary circle-of-confusion clamp patch (`LARP_DOF=off` / `LARP_NO_DOF=1`; stock DoF kept on by default) to disable depth-of-field blur cleanly for extra FPS.
 - *(Note: `residency.rs`, `ownedslab.rs`, kept-mip VRAM capping, and display keep-awake are now provided natively by upstream `amd-4.7.3`.)*
 
-### RDNA 1 device-removal hardening (from tester DRED reports)
+### RDNA 1 device-removal hardening & GFX10.1 driver-guided optimizations
 - **`crates/larp-shader/src/emit/mod.rs`**: Adds pixel programs `398971d1222d8f95` (DRED: hang in an indirect mesh-fallback draw, list stopped at command 275 of 385, native Windows RX 5700 XT) and `19acd330dacc8f32` (learned on a second RX 5700 XT PC) to `DEFAULT_NO_LIVE_QUADS`, so they translate in the safer form from the first start instead of crashing once to learn it.
+- **`crates/larp-gpu/src/mesh_indirect.rs`**: Sets `ThreadGroupCountY/Z = 0` and `InstanceCount = 0` when `groups == 0` in both single-record and multi-record indirect mesh converters, letting GFX10's Command Processor skip culled mesh draws without hitting GFX10's zero-count consecutive draw hazard (Mesa RADV `radv_cmd_buffer.c` / `ac_gpu_info.c` `has_ngg_fully_culled_bug`).
+- **`crates/larp-gpu/src/draw.rs`**: Calls `list.note_gpu_work()` and `list.bump_indirect_epoch()` in `flush_mesh_batch` (so mesh-only command lists are never misclassified as untouched or leave stale depth twins/caches) and switches Phase 2/3 PSO & root-signature holds to lock-free `keep_unk` / `noted_pipelines` batching.
+- **`crates/larp-gpu/src/ambient.rs`**: Upgrades `keep` and `place` compute passes from `[numthreads(8, 4, 1)]` (`Dispatch(4, 5, 1)`) to `[numthreads(8, 8, 1)]` (`Dispatch(4, 3, 1)`), eliminating 50% idle lanes per Wave64 wavefront on GFX10 (40% fewer waves launched).
+- **`crates/larp-gpu/src/ownedslab.rs`**: Drops replaced `ID3D12Heap` objects outside the `SLABS`/`SHARED` mutex (`place_with_gone`, ported from `larpcity/larp` #6276 / `VGLALALA/vodka-rdna` #78) and adds `LARP_COPY_SLAB` opt-out (`skuza-oss/vodka` #1634).
 
 ---
 

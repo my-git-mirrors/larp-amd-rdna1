@@ -324,7 +324,7 @@ bool is_garbage_probe(float3 c) {
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
     if (at.x >= CX || at.y >= CY) return;
     uint w, h;
@@ -369,7 +369,7 @@ void mean() {
 #endif
 
 #ifdef PLACE
-[numthreads(8, 4, 1)]
+[numthreads(8, 8, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     if (at.x >= CX || at.y >= CY) return;
     float2 size = float2(width, height);
@@ -838,12 +838,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 4, 5, 1);
+                run(&pass.keep, 4, 3, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Miss => {
-                run(&pass.place, 4, 5, 1);
+                run(&pass.place, 4, 3, 1);
                 run(&pass.gather, 10, 6, 1);
                 run(&pass.reflection, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -862,7 +862,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 4, 5, 1);
+                    run(&pass.place, 4, 3, 1);
                     run(&pass.gather, 10, 6, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
