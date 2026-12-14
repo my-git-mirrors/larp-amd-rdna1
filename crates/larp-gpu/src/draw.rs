@@ -6381,8 +6381,31 @@ impl State {
         src_compute: bool,
         dst_compute: bool,
     ) -> Option<Vec<CapturedArg>> {
+        let list_ctx = if stage.plan.lists {
+            match self.heaps[0] {
+                0 => None,
+                h => {
+                    let heap = crate::descriptor::heap(h as This);
+                    heap.host().map(|host| {
+                        let heap_key = std::ptr::from_ref(heap) as usize;
+                        let staged_here = if self.last_staged_heap.0 == heap_key {
+                            self.last_staged_heap.1
+                        } else {
+                            let here = crate::descriptor::stage::region_in(&host.heap);
+                            self.last_staged_heap = (heap_key, here);
+                            here
+                        };
+                        let live = self.live.begin();
+                        self.seen.begin(list, live);
+                        (heap, host, heap_key, staged_here, list.id(), self.live.serial())
+                    })
+                }
+            }
+        } else {
+            None
+        };
         self.sent.capture = Some(Vec::new());
-        let ok = self.bind_stage(list, stage, src_compute, dst_compute, None);
+        let ok = self.bind_stage(list, stage, src_compute, dst_compute, list_ctx);
         let captured = self.sent.capture.take().unwrap_or_default();
         ok.then_some(captured)
     }
