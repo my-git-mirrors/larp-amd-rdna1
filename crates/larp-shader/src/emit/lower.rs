@@ -4010,7 +4010,7 @@ impl<'a> Lower<'a> {
         let (mut mesh_counts, mut alloc_region) = (None, HashSet::new());
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
         if let StageIo::Ms(ms) = &x.native.io {
-            mesh_mode = super::mesh_exact();
+            mesh_mode = if mesh_as_compute { MeshExact::Off } else { super::mesh_exact() };
             if mesh_mode != MeshExact::Off {
                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
