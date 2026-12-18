@@ -5,19 +5,17 @@ Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [ice
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
-## [Unreleased] – 2026-12-14 (`rt-off`)
+## [v0.3.0-testfix.2] – 2026-12-18 (`rt-off`)
 
+- Bump `version.toml` to `0.3.0-testfix.2` and update docs (`README.md`, `CHANGES.md`, `CHANGELOG.md`).
+- `0ed9cd2` (2026-12-14) Sync `README.md`, `CHANGES.md`, and `CHANGELOG.md` on `rt-off`.
 - `8493881` (2026-12-14) Fix mesh-fallback `capture_stage` / `bind_stage` passing `None` for `list_ctx` (restores all mesh-fallback draws on RDNA 1).
-- `9dc8bd4` (2026-12-14) Force `MeshExact::Off` when lowering mesh-as-compute so `setMeshOutputCounts` is never emitted into compute DXIL (fixes Mesa ACO `@set_vertex_and_primitive_count` abort).
+- `9dc8bd4` (2026-12-14) Force `MeshExact::Off` when lowering mesh-as-compute so `setMeshOutputCounts` is never emitted into compute DXIL (fixes Windows `amdxc64.dll+0x7da44a` `0xc0000005` shader compiler crashes / 12-worker pipeline deadlock and Mesa ACO `@set_vertex_and_primitive_count` aborts).
+- `b47418a` (2026-12-14) Improve RDNA 1 (GFX10.1) mesh indirect skip (`InstanceCount = 0` / `ThreadGroupCountY/Z = 0`), mesh batch sync/locks (`note_gpu_work`, `bump_indirect_epoch`, lock-free `keep_unk`), Wave64 `ambient.rs` occupancy, and off-lock `ownedslab.rs` heap drops (`place_with_gone`, `LARP_COPY_SLAB`).
 
 ## [v0.3.0-testfix.1] – 2026-12-13 (`rt-off`)
 
-- GFX10.1 (RDNA 1) driver-guided stability & performance improvements (analyzed against Mesa RADV/ACO & `vkd3d-proton`):
-  - `mesh_indirect.rs`: emit `InstanceCount = 0` and `ThreadGroupCountY/Z = 0` when `groups == 0` so GFX10 Command Processor skips culled indirect mesh draws cleanly (avoiding GFX10 zero-count consecutive draw hangs).
-  - `draw.rs`: call `list.note_gpu_work()` and `list.bump_indirect_epoch()` in `flush_mesh_batch` and use lock-free `keep_unk` / `noted_pipelines` for Phase 2/3 PSO & root holds.
-  - `ambient.rs`: upgrade `keep` and `place` compute shaders to `[numthreads(8, 8, 1)]` (`Dispatch(4, 3, 1)`) for full Wave64 wavefront occupancy on RDNA 1.
-  - `ownedslab.rs`: drop replaced `ID3D12Heap` objects outside `SLABS`/`SHARED` locks (`place_with_gone`) and add `LARP_COPY_SLAB` opt-out.
-- Merge upstream `iceboerg00/larp-amd` **`amd-4.7.3`** (`5414ec2`, `9fc9808`, `3b762b7`): new `larp 1.3` graphics layer and shader translator, AMD `first-lane` heap handle preservation fix (`amd-4.7.1`), low-memory pipeline build completion fix, RX 6000 compute queue / shadows fix, native display keep-awake, `ownedslab`, `residency`, `larp-deflate`, `larp-opus`, and `mimalloc`.
+- `a48acd0` (2026-12-13) Merge upstream `iceboerg00/larp-amd` **`amd-4.7.3`** (`5414ec2`, `9fc9808`, `3b762b7`): new `larp 1.3` graphics layer and shader translator, AMD `first-lane` heap handle preservation fix (`amd-4.7.1`), low-memory pipeline build completion fix, RX 6000 compute queue / shadows fix, native display keep-awake, `ownedslab`, `residency`, `larp-deflate`, `larp-opus`, and `mimalloc`.
 - Reapply 4-pillar RDNA 1 no-RT compatibility layer (mesh-as-compute + 3-phase batching with `flush_replay` before Phase 3, `SV_Barycentrics` fallback, 5 embedded `-DLARP_NO_RT=1` shadow-ray shaders + 9 `ambient.rs` hooks, `memory_saver` + `nodof` from `MrEikka/jaxe`).
 - `9875f3c` (2026-12-11) Add RDNA 1 pixel programs `398971d1222d8f95` and `19acd330dacc8f32` to `DEFAULT_NO_LIVE_QUADS` (tester DRED reports).
 

@@ -14,7 +14,7 @@ AMD RDNA 1 GPUs (GFX10.1 — RX 5700 XT, RX 5700, RX 5600 XT, RX 5500 XT) lack t
 
 ### Pillar 1 — Mesh-as-Compute + 3-Phase Batched Deferred Draw Execution
 - **`crates/larp-shader/src/emit/mesh_vs.rs`** *(new)*, **`crates/larp-shader/src/emit/lower.rs`**, **`crates/larp-shader/src/emit/mod.rs`**, **`crates/larp-shader/src/emit/shader.rs`**:
-  - Lowers Xbox Series mesh shaders to DXIL compute shaders + generated passthrough vertex shaders (`translate_mesh_as_compute`) with 128-bit aligned VMEM loads/stores (`mesh_out_store_at`, `mesh_out_store`, `mesh_group_id`), forces `MeshExact::Off` when lowering mesh-as-compute (preventing Mesa ACO `@set_vertex_and_primitive_count` aborts), and emits a custom synthetic-barycentric vertex shader variant when the paired pixel shader uses `SV_Barycentrics`.
+  - Lowers Xbox Series mesh shaders to DXIL compute shaders + generated passthrough vertex shaders (`translate_mesh_as_compute`) with 128-bit aligned VMEM loads/stores (`mesh_out_store_at`, `mesh_out_store`, `mesh_group_id`), forces `MeshExact::Off` when lowering mesh-as-compute (preventing both Mesa ACO `@set_vertex_and_primitive_count` aborts on Linux and Windows `amdxc64.dll+0x7da44a` `0xc0000005` shader compiler crashes / 12-worker pipeline deadlocks), and emits a custom synthetic-barycentric vertex shader variant when the paired pixel shader uses `SV_Barycentrics`.
 - **`crates/larp-gpu/src/mesh_indirect.rs`** *(new)*:
   - GPU compute converter translating Xbox indirect mesh dispatch arguments into host indirect compute + draw command buffers.
 - **`crates/larp-gpu/src/host.rs`**:
@@ -86,13 +86,12 @@ All upstream `larp-amd 4.7.3` (`3b762b7`) features remain intact on `rt-off`:
 
 ---
 
-## 3. Summary Comparison: `rt-off` vs. `rt-off-freaky`
+## 3. Summary Comparison: `rt-off` vs. `rt-off-freaky` vs. `rt-off-vodka`
 
-| Area | `rt-off` *(this branch)* | `rt-off-freaky` |
-|---|---|---|
-| **Upstream Base** | `iceboerg00/larp-amd` (`amd-4.6.1` / `larp 1.2`) | `freaky-larp-group/freaky-larp` (`2.1.1` / `larp v1.3.0`) |
-| **RDNA 1 Pillars 1–4** | Full | Full (+ 1M & 2M embedded no-RT shadow shaders + state-deduped mesh batching) |
-| **`MrEikka/jaxe` 8 GB VRAM/RAM/DoF/Awake Ports** | `residency`, `copyheaps`, `ownedslab`, `memory_saver`, `nodof`, `display_awake` | `residency` & `ownedslab` (upstream) + `copyheaps`, `memory_saver`, `nodof`, `display_awake` |
-| **AMD Windows RX 6000 / Adrenalin Suite (`amdgen`, Anti-Lag 2)** | Full `larp-amd 4.6.1` suite | `freaky-larp` Linux/RADV-focused AMD stack |
-| **Native CPU Recomp (`larp-recomp`), `mimalloc`, ReBAR `GPU_UPLOAD`, AVX2 BCPack, RADV SDMA, Wine+AMD Allocator/Alias Fixes** | Not included | Included from `freaky-larp 2.1.1` |
-| **Dynamic Weather, FOV Sliders, Post-FX Toggles, `2560x1080`, Photo Mode, Offline DLC, Linux Launcher** | Not included | Included from `freaky-larp 2.1.1` |
+| Area | `rt-off` *(this branch)* | `rt-off-freaky` | `rt-off-vodka` |
+|---|---|---|---|
+| **Upstream Base** | `iceboerg00/larp-amd` (`amd-4.7.3` / `larp 1.3`) | `freaky-larp-group/freaky-larp` (`3.0.6` / `larp 1.3`) | `skuza-oss/vodka` (`0.7.3` / `larp 1.3`) + `VGLALALA/vodka-rdna` (`1.4.1-pre.2`) |
+| **RDNA 1 Pillars 1–4** | Full | Full (+ 1M & 2M embedded no-RT shadow shaders) | Full (+ promoted-binding mesh-fallback root layout & `VSH5` cache) |
+| **`MrEikka/jaxe` 8 GB VRAM/RAM/DoF Ports** | `memory_saver`, `nodof` (`residency`, `ownedslab`, display keep-awake upstream) | `copyheaps`, `memory_saver`, `nodof`, `display_awake` (`residency`, `ownedslab` upstream) | `memory_saver`, `nodof` (`residency`, `ownedslab`, tight-budget slab slack upstream/vodka-rdna) |
+| **AMD Windows RX 5000/6000 / Adrenalin Suite (`amdgen`, Anti-Lag 2)** | Full `larp-amd 4.7.3` suite | `freaky-larp` Linux/RADV-focused AMD stack | `vodka 0.7.3` + `vodka-rdna` AMD/RDNA fixes |
+| **Native CPU Recomp (`larp-recomp`), ReBAR `GPU_UPLOAD`, RADV SDMA, Dynamic Weather / FOV / Photo Mode** | Not included (`mimalloc` included upstream) | Included from `freaky-larp 3.0.6` | Not included (`mimalloc`, `fast-bcpack 0.2.0` included upstream) |

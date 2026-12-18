@@ -28,7 +28,7 @@ larp-amd-rdna1_v<fork>_<branch>_<merged><merged_ver>_<base><base_ver>_<short_sha
 ```
 
 Examples:
-- `larp-amd-rdna1_v0.3.0-testfix.1_rt-off_amd4.7.3_larp1.3_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0-testfix.2_rt-off_amd4.7.3_larp1.3_<sha>.zip`
 - `larp-amd-rdna1_v0.3.0-testfix.1_rt-off-vodka_vodka0.7.3_larp1.3_<sha>.zip`
 - `larp-amd-rdna1_v0.3.0_rt-off-freaky_freaky3.0.6_larp1.3_<sha>.zip`
 
@@ -111,7 +111,7 @@ Copy `target\release\larp.exe` (or `target\x86_64-pc-windows-msvc\release\larp.e
 ## Credits and License
 
 - **[iceboerg00/larp-amd](https://github.com/iceboerg00/larp-amd)** — upstream AMD fork behind `rt-off`.
-- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`2.1.1`) & **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — Linux/RADV performance forks behind `rt-off-freaky` and `rt-off-xmem`.
+- **[freaky-larp-group/freaky-larp](https://gitlab.com/freaky-larp-group/freaky-larp)** (`3.0.6`), **[skuza-oss/vodka](https://github.com/skuza-oss/vodka)** (`0.7.3`) & **[VGLALALA/vodka-rdna](https://github.com/VGLALALA/vodka-rdna)** (`1.4.1-pre.2`), and **[DekompileDisDih/larp-xmem](https://git.gtahub.st/github/DekompileDisDih--larp-xmem.git)** (`1.6.1`) — upstream forks behind `rt-off-freaky`, `rt-off-vodka`, and `rt-off-xmem`.
 - **[MrEikka/jaxe](https://git.gtahub.st/MrEikka/jaxe)** (GPL-3.0-or-later, and its upstream GPL-3.0 contributors) — source of the ported `residency.rs` (D3D12 VRAM residency priorities), `copyheaps.rs` (256 KiB shared small-copy heaps), `ownedslab.rs` (opt-in shared owned-copy slabs), `memory_saver.rs` (≤24 GiB RAM idle-cache policy), `nodof.rs` (GFX10 DoF CoC clamp patch), and `display_awake.rs` (foreground display keep-awake) modules, plus RX 6000 fixes.
 - **[larpcity/larp](https://github.com/larpcity/larp)** and **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, and their contributors.
 - **[VIctory](https://github.com/Marvisak/VIctory)** / **VIctory-RDNA1-Hybrid** / **VIctory-xmem** — original base and no-RT stand-in concepts.
