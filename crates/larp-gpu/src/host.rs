@@ -2476,8 +2476,8 @@ struct ListMeshScratch {
     cursors: [u64; 2],
 }
 
-/// Shared device-local mesh-fallback scratch ring buffers (`Data` = 96 MiB,
-/// `Commands` = 256 KiB). All graphics command lists execute serially on the
+/// Shared device-local mesh-fallback scratch ring buffers (`Data` = 160 MiB,
+/// `Commands` = 512 KiB). All graphics command lists execute serially on the
 /// direct queue, so sharing the rings keeps mesh-fallback VRAM bounded.
 static MESH_SCRATCH_SHARED: Mutex<[Option<(ID3D12Resource, u64)>; 2]> = Mutex::new([None, None]);
 
@@ -13489,7 +13489,7 @@ impl HostList {
 
     /// Whether `len` bytes fit in the current mesh-fallback ring buffer without wrapping.
     pub(crate) fn mesh_scratch_fits(&self, len: u64, pool: MeshScratchPool) -> bool {
-        let align = if pool == MeshScratchPool::Commands { 64 } else { 256 };
+        let align = 256u64;
         let needed = len.max(align).next_multiple_of(align);
         let idx = pool as usize;
         let ms = self.mesh_scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -13504,7 +13504,7 @@ impl HostList {
     /// Suballocates a slice of `len` bytes from the shared mesh-fallback ring buffer
     /// (`pool`), returning `(buffer, byte_offset, wrapped_or_first)`.
     pub(crate) fn mesh_scratch(&self, len: u64, pool: MeshScratchPool) -> Option<(ID3D12Resource, u64, bool)> {
-        let align = if pool == MeshScratchPool::Commands { 64 } else { 256 };
+        let align = 256u64;
         let needed = len.max(align).next_multiple_of(align);
         let idx = pool as usize;
         {

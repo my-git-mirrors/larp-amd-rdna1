@@ -28,7 +28,7 @@ larp-amd-rdna1_v<fork>_<branch>_<merged><merged_ver>_<base><base_ver>_<short_sha
 ```
 
 Examples:
-- `larp-amd-rdna1_v0.3.0-testfix.2_rt-off_amd4.7.3_larp1.3_<sha>.zip`
+- `larp-amd-rdna1_v0.3.0-testfix.3_rt-off_amd4.7.3_larp1.3_<sha>.zip`
 - `larp-amd-rdna1_v0.3.0-testfix.1_rt-off-vodka_vodka0.7.3_larp1.3_<sha>.zip`
 - `larp-amd-rdna1_v0.3.0_rt-off-freaky_freaky3.0.6_larp1.3_<sha>.zip`
 

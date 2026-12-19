@@ -745,17 +745,21 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// when `LARP_NO_LIVE_QUADS` is not set: those device-removed reports name (two from
 /// larp's issue 353, one from larp-amd's issue 119 on an RX 6600; two each learned on two
 /// players' PCs in 4.5.1: 35dff73759428365 on RX 9000 in larp-amd issues 476 and 479,
-/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order, plus two that
+/// b37565055f2f7d3b on RX 7000 in larp-amd issues 493 and 526), in order, plus four that
 /// removed the device on RX 5000 (RDNA 1) test PCs under the mesh-as-compute fallback on
 /// native Windows (Adrenalin 32.0.21045.29003): 398971d1222d8f95 (DRED: indirect mesh
-/// draw, list stopped at command 275 of 385) and 19acd330dacc8f32 (learned on a second PC). Every such
+/// draw, list stopped at command 275 of 385), 19acd330dacc8f32 (learned on a second PC),
+/// 4cde906781d9b043 (DRED: direct mesh draw, list 28 command 316 of 502), and
+/// 3847458f4cebb0ba (DRED: indirect mesh draw, list 25 command 77 of 139). Every such
 /// program (`all`) protects more, but its form makes AMD's driver compiler take hours on a
 /// first start (measured 6 December 2026: hours for all, under 5 minutes for this list).
-const DEFAULT_NO_LIVE_QUADS: [u64; 7] = [
+const DEFAULT_NO_LIVE_QUADS: [u64; 9] = [
     0x19ac_d330_dacc_8f32,
     0x35df_f737_5942_8365,
+    0x3847_458f_4ceb_b0ba,
     0x3989_71d1_222d_8f95,
     0x43fc_2af1_f709_20f1,
+    0x4cde_9067_81d9_b043,
     0x59b1_ba49_4f18_c894,
     0xb375_6505_5f2f_7d3b,
     0xc10e_7d95_d826_6d2a,

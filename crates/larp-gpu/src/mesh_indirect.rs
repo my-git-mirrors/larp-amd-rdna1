@@ -22,10 +22,11 @@ const MIN_SLOT_BYTES: u64 = 2 << 20;
 const MAX_SLOT_BYTES: u64 = 16 << 20;
 /// Shared device-local mesh-fallback output ring (160 MiB — packs 10–80 draws per batch/wrap).
 pub(crate) const DATA_RING_BYTES: u64 = 160 << 20;
-/// Shared device-local indirect command ring (256 KiB = 4,096 × 64-byte slots).
-pub(crate) const CMD_RING_BYTES: u64 = 256 << 10;
-/// Bytes per single-record command slot (dispatch at +0, draw at +16).
-pub(crate) const SINGLE_CMD_BYTES: u64 = 64;
+/// Shared device-local indirect command ring (512 KiB = 2,048 × 256-byte slots).
+pub(crate) const CMD_RING_BYTES: u64 = 512 << 10;
+/// Bytes per single-record command slot (dispatch at +0, draw at +16; 256 B keeps every
+/// slot on disjoint GFX10 128-byte L2 cache lines).
+pub(crate) const SINGLE_CMD_BYTES: u64 = 256;
 /// Bytes per multi-record compute command: three root UAV addresses, a dispatch, and padding.
 pub(crate) const COMPUTE_STRIDE: u32 = 40;
 

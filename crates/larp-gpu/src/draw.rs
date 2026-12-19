@@ -586,7 +586,6 @@ struct PendingMesh {
     cs_args: Vec<CapturedArg>,
     ps_args: Vec<CapturedArg>,
     data: HeldResource,
-    data_wrapped: bool,
     base: u64,
     kind: PendingMeshKind,
 }
@@ -608,7 +607,6 @@ enum PendingMeshKind {
         args_gpu: u64,
         count_gpu: Option<u64>,
         commands: HeldResource,
-        cmd_wrapped: bool,
         commands_gpu: u64,
         cmd_offset: u64,
         regions: crate::mesh_indirect::Regions,
@@ -6426,22 +6424,23 @@ impl State {
 
         // Phase 1: Batched indirect argument conversion (only if any Indirect item exists).
         let first_indirect = batch.iter().find_map(|item| match &item.kind {
-            PendingMeshKind::Indirect { commands, cmd_wrapped, .. } => Some((&commands.0, *cmd_wrapped)),
+            PendingMeshKind::Indirect { commands, .. } => Some(&commands.0),
             PendingMeshKind::Direct { .. } => None,
         });
-        if let Some((cmd_buf, cmd_wrapped)) = first_indirect
+        if let Some(cmd_buf) = first_indirect
             && let Some(convert) = crate::mesh_indirect::convert()
         {
-            if cmd_wrapped {
-                mesh_buffer_barrier(
-                    list,
-                    cmd_buf,
-                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                );
-            }
+            // Whole-buffer Enhanced Barrier: always transition `cmd_buf` back to
+            // `UNORDERED_ACCESS` before Phase 1 writes, even when the ring did not wrap,
+            // so D3D12 Enhanced Barrier state stays valid across consecutive batches.
+            mesh_buffer_barrier(
+                list,
+                cmd_buf,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            );
             crate::mesh_indirect::bind_convert(&list.list, convert);
             for item in &batch {
                 if let PendingMeshKind::Indirect {
@@ -6472,20 +6471,21 @@ impl State {
             self.mark_replay_needed(true);
         }
         self.ensure_heaps(list);
-        if batch[0].data_wrapped {
-            mesh_buffer_barrier(
-                list,
-                &batch[0].data.0,
-                D3D12_BARRIER_SYNC_VERTEX_SHADING
-                    | D3D12_BARRIER_SYNC_INDEX_INPUT
-                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_ACCESS_SHADER_RESOURCE
-                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
-                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            );
-        }
+        // Whole-buffer Enhanced Barrier: always transition `data` back to
+        // `UNORDERED_ACCESS` before Phase 2 dispatches so consecutive batches never
+        // write `data` while D3D12 tracks it in `SHADER_RESOURCE | INDEX_BUFFER`.
+        mesh_buffer_barrier(
+            list,
+            &batch[0].data.0,
+            D3D12_BARRIER_SYNC_VERTEX_SHADING
+                | D3D12_BARRIER_SYNC_INDEX_INPUT
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+                | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
         let mut ok = vec![false; batch.len()];
         let mut any_ran = false;
         let mut any_indexed = false;
@@ -6804,7 +6804,7 @@ impl State {
             },
             None => Vec::new(),
         };
-        let Some((data, data_offset, data_wrapped)) = list.mesh_scratch(needed_data, MeshScratchPool::Data) else {
+        let Some((data, data_offset, _)) = list.mesh_scratch(needed_data, MeshScratchPool::Data) else {
             return false;
         };
         list.keep(&data);
@@ -6816,7 +6816,6 @@ impl State {
             cs_args,
             ps_args,
             data: HeldResource(data),
-            data_wrapped,
             base,
             kind: PendingMeshKind::Direct {
                 groups,
@@ -6948,7 +6947,7 @@ impl State {
             },
             None => Vec::new(),
         };
-        let (Some((data, data_offset, data_wrapped)), Some((commands, cmd_offset, cmd_wrapped))) = (
+        let (Some((data, data_offset, _)), Some((commands, cmd_offset, _))) = (
             list.mesh_scratch(regions.bytes, MeshScratchPool::Data),
             list.mesh_scratch(commands_len, MeshScratchPool::Commands),
         ) else {
@@ -6977,14 +6976,12 @@ impl State {
             cs_args,
             ps_args,
             data: HeldResource(data),
-            data_wrapped,
             base,
             kind: PendingMeshKind::Indirect {
                 plan,
                 args_gpu,
                 count_gpu,
                 commands: HeldResource(commands),
-                cmd_wrapped,
                 commands_gpu,
                 cmd_offset,
                 regions,

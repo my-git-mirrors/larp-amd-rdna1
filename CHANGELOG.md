@@ -5,9 +5,18 @@ Per-commit changelog of **`larp-amd-rdna1`** (branch `rt-off`), forked from [ice
 All upstream commits up to `2026.12.06-amd-4.3-test1` (`39da78c`) are squashed into a single base entry at the bottom.
 
 
+## [v0.3.0-testfix.3] – 2026-12-19 (`rt-off`)
+
+- Fix Windows RX 5700 XT TDR/hang issues in mesh-fallback batching and learned-hash persistence:
+  - `shader_cache.rs`: call `sync_all()` after writing `no-live-quads-learned.txt` so learned hashes are not lost on hard TDR reboots.
+  - `emit/mod.rs`: add `4cde906781d9b043` and `3847458f4cebb0ba` to `DEFAULT_NO_LIVE_QUADS` (native Windows RX 5700 XT DRED reports).
+  - `mesh_indirect.rs` & `host.rs`: align `MeshScratchPool::Commands` and `SINGLE_CMD_BYTES` to `256` bytes (`512 KiB` ring) so consecutive indirect mesh slots never share a 128-byte GFX10 L2 cache line.
+  - `draw.rs`: always emit whole-buffer D3D12 Enhanced Barriers back to `UNORDERED_ACCESS` on `cmd_buf` (before Phase 1) and `data` (before Phase 2) in `flush_mesh_batch`, including on non-wrapping batches.
+- Bump `version.toml` to `0.3.0-testfix.3` and update `README.md`, `CHANGES.md`, and `CHANGELOG.md`.
+
 ## [v0.3.0-testfix.2] – 2026-12-18 (`rt-off`)
 
-- Bump `version.toml` to `0.3.0-testfix.2` and update docs (`README.md`, `CHANGES.md`, `CHANGELOG.md`).
+- `72551ce` (2026-12-18) Bump `version.toml` to `0.3.0-testfix.2` and update docs (`README.md`, `CHANGES.md`, `CHANGELOG.md`).
 - `0ed9cd2` (2026-12-14) Sync `README.md`, `CHANGES.md`, and `CHANGELOG.md` on `rt-off`.
 - `8493881` (2026-12-14) Fix mesh-fallback `capture_stage` / `bind_stage` passing `None` for `list_ctx` (restores all mesh-fallback draws on RDNA 1).
 - `9dc8bd4` (2026-12-14) Force `MeshExact::Off` when lowering mesh-as-compute so `setMeshOutputCounts` is never emitted into compute DXIL (fixes Windows `amdxc64.dll+0x7da44a` `0xc0000005` shader compiler crashes / 12-worker pipeline deadlock and Mesa ACO `@set_vertex_and_primitive_count` aborts).

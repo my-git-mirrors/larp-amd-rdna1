@@ -315,7 +315,10 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .create(true)
         .append(true)
         .open(path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+        .and_then(|mut f| {
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()
+        });
     let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
     match written {
         Ok(()) => tracing::error!(

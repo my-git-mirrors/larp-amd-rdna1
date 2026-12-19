@@ -3,7 +3,7 @@
 
 [fork]
 name = "larp-amd-rdna1"
-version = "0.3.0-testfix.2"
+version = "0.3.0-testfix.3"
 channel = "rt-off"
 
 [base]
